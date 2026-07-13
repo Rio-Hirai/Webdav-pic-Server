@@ -19,6 +19,7 @@
     <!--
       ブラウザ向け縦スクロール閲覧。
       画像は既存 WebDAV GET（WebP 変換）を img src で利用する。
+      品質・サイズはサーバー設定（DEFAULT_QUALITY / PHOTO_SIZE）に任せる（?q= は付けない）。
       /review は一覧 UI のみ担当し、サーバー本体の配信経路は変更しない。
     -->
     <header class="topbar" id="topbar">
@@ -32,17 +33,6 @@
           >
             <input type="checkbox" id="thumbsToggle" />
             <span class="toggle-label">サムネイル</span>
-          </label>
-          <label class="quality" title="変換品質（既存 ?q= パラメータ）">
-            <span class="quality-label">Q</span>
-            <input
-              type="number"
-              id="qualityInput"
-              min="10"
-              max="100"
-              step="5"
-              value="70"
-            />
           </label>
         </div>
         <div class="topbar-icons" id="topbarIcons">

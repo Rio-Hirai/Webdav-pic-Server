@@ -162,14 +162,6 @@ body.is-reading .topbar {
   accent-color: var(--accent);
 }
 
-.quality {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  font-size: 0.8rem;
-  color: var(--muted);
-}
-
 /* サムネイルなし: テキスト一覧（変換リクエストを発生させない） */
 .list {
   display: flex;
@@ -205,15 +197,6 @@ body.is-reading .topbar {
   font-size: 0.78rem;
   color: var(--muted);
   white-space: nowrap;
-}
-
-.quality input {
-  width: 4.2rem;
-  padding: 0.3rem 0.4rem;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--input-bg);
-  color: var(--ink);
 }
 
 .btn {
@@ -553,11 +536,6 @@ body.is-reading #app {
 
   .toggle-label {
     display: none;
-  }
-
-  .quality input {
-    width: 3rem;
-    padding: 0.25rem 0.3rem;
   }
 
   .icon-btn,

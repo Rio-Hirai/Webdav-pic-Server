@@ -3,6 +3,7 @@
  *
  * - /review/api/browse でフォルダ階層を辿る
  * - 画像は ROOT 相対の既存 URL を img で要求し、サーバー側 WebP 変換をそのまま使う
+ * - 品質・サイズは ?q= を付けず DEFAULT_QUALITY / PHOTO_SIZE に統一する
  * - WebDAV クライアント向け挙動には触れない（別プレフィックスの閲覧専用）
  */
 
@@ -14,7 +15,6 @@
     history.scrollRestoration = "manual";
   }
 
-  const STORAGE_QUALITY = "review.quality";
   const STORAGE_THUMBS = "review.thumbs";
   const STORAGE_PROGRESS = "review.progress.";
   // 設定画面と共通（/setting のダーク切替と同期）
@@ -22,7 +22,6 @@
 
   const els = {
     crumbs: document.getElementById("crumbs"),
-    qualityInput: document.getElementById("qualityInput"),
     thumbsToggle: document.getElementById("thumbsToggle"),
     themeToggle: document.getElementById("themeToggle"),
     btnBack: document.getElementById("btnBack"),
@@ -93,12 +92,6 @@
     });
   }
 
-  function getQuality() {
-    const n = Number(els.qualityInput.value);
-    if (!Number.isFinite(n)) return 70;
-    return Math.min(100, Math.max(10, Math.round(n)));
-  }
-
   /** 一覧サムネイル（表紙変換）を使うか。既定オフ。 */
   function thumbsEnabled() {
     return !!(els.thumbsToggle && els.thumbsToggle.checked);
@@ -145,12 +138,6 @@
       /* ignore */
     }
     applyTheme(next);
-  }
-
-  function withQuality(url) {
-    const q = getQuality();
-    const sep = url.includes("?") ? "&" : "?";
-    return `${url}${sep}q=${q}`;
   }
 
   function parseHash() {
@@ -342,7 +329,7 @@
 
       if (showThumbs) {
         const cover = d.coverUrl
-          ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withQuality(d.coverUrl))}" alt="" />`
+          ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(d.coverUrl)}" alt="" />`
           : `<div class="cover placeholder" aria-hidden="true"></div>`;
         html.push(`
           <a class="card" href="${href}" data-path="${escapeHtml(d.path)}">
@@ -367,7 +354,7 @@
       for (const img of data.images.slice(0, 48)) {
         html.push(`
           <button type="button" class="card image-card" data-read-path="${escapeHtml(data.path || "")}">
-            <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withQuality(img.url))}" alt="${escapeHtml(img.name)}" />
+            <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(img.url)}" alt="${escapeHtml(img.name)}" />
             <div class="card-body">
               <div class="card-title">${escapeHtml(img.name)}</div>
             </div>
@@ -549,7 +536,7 @@
       figure.className = "page";
       figure.dataset.index = String(i);
       figure.innerHTML = `
-        <div class="page-slot" data-src="${escapeHtml(withQuality(img.url))}">
+        <div class="page-slot" data-src="${escapeHtml(img.url)}">
           <span class="page-num">${i + 1}</span>
         </div>`;
       frag.appendChild(figure);
@@ -700,11 +687,10 @@
     }
   }
 
-  // 品質・サムネイル・テーマの復元（サムネイルは既定オフ＝軽量）
+  // サムネイル・テーマの復元（サムネイルは既定オフ＝軽量）
+  // 画質はサーバー DEFAULT_QUALITY に任せる（UI / localStorage では持たない）
   applyTheme(getStoredTheme());
   try {
-    const saved = localStorage.getItem(STORAGE_QUALITY);
-    if (saved) els.qualityInput.value = saved;
     const thumbsSaved = localStorage.getItem(STORAGE_THUMBS);
     if (els.thumbsToggle) {
       els.thumbsToggle.checked = thumbsSaved === "1";
@@ -712,13 +698,6 @@
   } catch (_) {
     /* ignore */
   }
-  els.qualityInput.addEventListener("change", () => {
-    try {
-      localStorage.setItem(STORAGE_QUALITY, String(getQuality()));
-    } catch (_) {
-      /* ignore */
-    }
-  });
   if (els.themeToggle) {
     els.themeToggle.addEventListener("click", toggleTheme);
   }

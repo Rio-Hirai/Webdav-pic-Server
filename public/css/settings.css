@@ -105,6 +105,7 @@ button{background:var(--accent);color:#fff;border:none;padding:8px 12px;border-r
 /* ゴーストボタン（セカンダリアクション用）
    - 透明背景で控えめな見た目 */
 .btn-ghost{background:var(--ghost-bg);color:var(--text);border:1px solid transparent;cursor:pointer}
+a.btn-ghost{display:inline-block;padding:8px 12px;border-radius:6px;text-decoration:none}
 /* 可視性とアクセシビリティのためのゴーストボタンのホバー/フォーカス */
 /* プライマリボタンのホバー効果
    - 色を少し暗くして視覚的フィードバック

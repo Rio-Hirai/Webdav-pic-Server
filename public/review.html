@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>作品プレビュー</title>
+    <link rel="icon" href="/icons/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/review/css/review.css" />
+    <script>
+      // フラッシュ防止: 設定画面と同じ settings_theme を初期適用
+      try {
+        if (localStorage.getItem("settings_theme") === "dark") {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <!--
+      ブラウザ向け縦スクロール閲覧。
+      画像は既存 WebDAV GET（WebP 変換）を img src で利用する。
+      /review は一覧 UI のみ担当し、サーバー本体の配信経路は変更しない。
+    -->
+    <header class="topbar" id="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/review" id="brandLink">作品プレビュー</a>
+        <nav class="crumbs" id="crumbs" aria-label="パンくず"></nav>
+        <div class="topbar-actions">
+          <label
+            class="toggle"
+            title="オフ推奨: 一覧の表紙変換を止めて軽くする。読むときだけ画像を取得"
+          >
+            <input type="checkbox" id="thumbsToggle" />
+            <span>サムネイル</span>
+          </label>
+          <label class="quality" title="変換品質（既存 ?q= パラメータ）">
+            Q
+            <input
+              type="number"
+              id="qualityInput"
+              min="10"
+              max="100"
+              step="5"
+              value="70"
+            />
+          </label>
+          <button type="button" class="btn ghost" id="themeToggle">ダーク</button>
+          <button type="button" class="btn ghost" id="btnBack" hidden>戻る</button>
+          <a class="btn ghost" href="/setting">設定</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="app">
+      <section id="browseView" class="view">
+        <p class="status" id="browseStatus">読み込み中…</p>
+        <div class="grid" id="dirGrid"></div>
+      </section>
+
+      <section id="readerView" class="view" hidden>
+        <div class="reader-bar" id="readerBar">
+          <button type="button" class="btn ghost" id="btnCloseReader">一覧へ</button>
+          <span class="reader-title" id="readerTitle"></span>
+          <span class="reader-progress" id="readerProgress">0 / 0</span>
+        </div>
+        <div class="pages" id="pages"></div>
+        <p class="reader-end" id="readerEnd" hidden>おわり</p>
+      </section>
+    </main>
+
+    <script src="/review/js/review.js" defer></script>
+  </body>
+</html>

@@ -47,6 +47,9 @@ const {
 // メモリキャッシュモジュール
 const { memoryCache, preloadFolderImages } = require("./memory-cache");
 
+// ブラウザ向け作品プレビュー（一覧 API のみ。画像本体は既存 WebDAV GET 変換経路を使用）
+const { browseDirectory } = require("./review");
+
 const PassThrough = stream.PassThrough; // ストリーム処理 - PassThrough、pipeline等のストリーム操作、メモリ効率化
 const pipeline = promisify(stream.pipeline); // ストリーム処理 - PassThrough、pipeline等のストリーム操作、メモリ効率化
 
@@ -694,6 +697,145 @@ function startWebDAV(activeCacheDir) {
               res.writeHead(404); // ステータスコードを404に設定
               return res.end("Not found"); // ファイルが見つからない場合はNot foundを送信
             }
+          }
+
+          // --- 作品プレビュー UI: /review ---
+          // WebDAV / 画像変換経路とは独立したプレフィックス。
+          // 画像バイト列は返さず、一覧 JSON と静的 HTML/JS/CSS のみ担当する。
+          // ページ側は既存の ROOT 相対画像 URL を img で要求し、通常の GET 変換を利用する。
+          try {
+            const REVIEW_PREFIX = "/review";
+            if (
+              urlPath === REVIEW_PREFIX ||
+              urlPath.startsWith(REVIEW_PREFIX + "/")
+            ) {
+              const publicDir = path.join(__dirname, "..", "public");
+              const reviewStaticBase = path.resolve(publicDir);
+
+              // GET /review/api/browse?path=...
+              if (
+                req.method === "GET" &&
+                (urlPath === "/review/api/browse" ||
+                  urlPath === "/review/api/browse/")
+              ) {
+                try {
+                  const rawQuery = (req.url.split("?")[1] || "").replace(
+                    /#.*$/,
+                    ""
+                  );
+                  const params = new URLSearchParams(rawQuery);
+                  const rel = params.get("path") || "";
+                  // thumbs=1 のときだけ表紙探索（子 readdir）。既定はオフで軽量一覧。
+                  const includeCovers =
+                    params.get("thumbs") === "1" ||
+                    params.get("thumbs") === "true";
+                  const data = await browseDirectory({
+                    rootPath: ROOT_PATH,
+                    relPath: rel,
+                    maxList: getMaxList(),
+                    includeCovers,
+                  });
+                  res.writeHead(200, {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "no-store",
+                  });
+                  return res.end(JSON.stringify(data));
+                } catch (e) {
+                  const code = e && e.code;
+                  if (code === "ACCESS_DENIED") {
+                    res.writeHead(403, {
+                      "Content-Type": "application/json; charset=utf-8",
+                    });
+                    return res.end(JSON.stringify({ error: "access_denied" }));
+                  }
+                  if (code === "NOT_FOUND" || code === "NOT_DIR") {
+                    res.writeHead(404, {
+                      "Content-Type": "application/json; charset=utf-8",
+                    });
+                    return res.end(JSON.stringify({ error: "not_found" }));
+                  }
+                  logger.warn("[review browse error]", e);
+                  res.writeHead(500, {
+                    "Content-Type": "application/json; charset=utf-8",
+                  });
+                  return res.end(JSON.stringify({ error: "browse_error" }));
+                }
+              }
+
+              // GET /review または /review/ → HTML
+              if (
+                req.method === "GET" &&
+                (urlPath === "/review" || urlPath === "/review/")
+              ) {
+                const filePath = path.join(publicDir, "review.html");
+                try {
+                  const data = await fs.promises.readFile(filePath, "utf8");
+                  res.writeHead(200, {
+                    "Content-Type": "text/html; charset=utf-8",
+                  });
+                  return res.end(data);
+                } catch (e) {
+                  logger.warn("[review UI serve error]", e);
+                  res.writeHead(500);
+                  return res.end("Unable to load review UI");
+                }
+              }
+
+              // /review/js|css/... 静的ファイル（API 以外）
+              if (
+                req.method === "GET" &&
+                urlPath.startsWith(REVIEW_PREFIX + "/") &&
+                !urlPath.startsWith(REVIEW_PREFIX + "/api/")
+              ) {
+                const rel = urlPath.slice(REVIEW_PREFIX.length + 1);
+                const filePath = path.resolve(reviewStaticBase, rel);
+                if (
+                  filePath !== reviewStaticBase &&
+                  !filePath.startsWith(reviewStaticBase + path.sep)
+                ) {
+                  res.writeHead(403);
+                  return res.end("Forbidden");
+                }
+                try {
+                  const fileExt = path.extname(filePath).toLowerCase();
+                  const isTextFile = [
+                    ".js",
+                    ".css",
+                    ".html",
+                    ".htm",
+                    ".txt",
+                    ".json",
+                    ".svg",
+                    ".xml",
+                  ].includes(fileExt);
+                  let data;
+                  if (isTextFile) {
+                    const text = await fs.promises.readFile(filePath, "utf8");
+                    data = Buffer.from(text, "utf8");
+                  } else {
+                    data = await fs.promises.readFile(filePath);
+                  }
+                  res.writeHead(200, {
+                    "Content-Type": getContentType(fileExt),
+                  });
+                  return res.end(data);
+                } catch (e) {
+                  res.writeHead(404);
+                  return res.end("Not found");
+                }
+              }
+
+              res.writeHead(404);
+              return res.end("Not found");
+            }
+          } catch (e) {
+            // /review プレフィックス処理中の想定外エラー。WebDAV 本体へ落とさない。
+            logger.warn("[review ui handler error]", e);
+            if (!res.headersSent) {
+              res.writeHead(500);
+              return res.end("Review UI error");
+            }
+            return;
           }
 
           // --- 設定UIエンドポイント: /setting を提供 ---

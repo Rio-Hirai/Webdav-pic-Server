@@ -1,0 +1,125 @@
+/**
+ * 作品プレビュー一覧ロジックの単体テスト。
+ * 受け入れ観点: 自然順・ROOT 外拒否・画像葉の readable 判定。
+ */
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const {
+  naturalSortNames,
+  toUrlPath,
+  resolveUnderRoot,
+  browseDirectory,
+} = require("../.core/review");
+
+describe("review helpers", () => {
+  test("自然順でページ番号を並べる", () => {
+    const sorted = naturalSortNames([
+      "00010.jpg",
+      "0002.jpg",
+      "0001.jpg",
+      "cover.png",
+    ]);
+    expect(sorted).toEqual([
+      "0001.jpg",
+      "0002.jpg",
+      "00010.jpg",
+      "cover.png",
+    ]);
+  });
+
+  test("パスをセグメント単位で URL エンコードする", () => {
+    expect(toUrlPath("一般コミック/作品/0001.jpg")).toBe(
+      "/" +
+        ["一般コミック", "作品", "0001.jpg"].map(encodeURIComponent).join("/")
+    );
+  });
+
+  test("ROOT 外パスは拒否する", () => {
+    const root = path.resolve("/tmp/review-root");
+    expect(resolveUnderRoot(root, "../outside")).toBeNull();
+  });
+});
+
+describe("browseDirectory", () => {
+  /** @type {string} */
+  let tmpRoot;
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "review-browse-"));
+    fs.mkdirSync(path.join(tmpRoot, "cat", "work"), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, "cat", "work", "0002.jpg"), "x");
+    fs.writeFileSync(path.join(tmpRoot, "cat", "work", "0001.jpg"), "x");
+    fs.mkdirSync(path.join(tmpRoot, "cat", "empty-dir"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  test("画像がある葉フォルダは readable で自然順の images を返す", async () => {
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat/work",
+    });
+    expect(data.readable).toBe(true);
+    expect(data.images.map((i) => i.name)).toEqual(["0001.jpg", "0002.jpg"]);
+    expect(data.images[0].url).toContain(encodeURIComponent("0001.jpg"));
+  });
+
+  test("カテゴリ階層では子の表紙推定とディレクトリ一覧を返す", async () => {
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      includeCovers: true,
+    });
+    expect(data.readable).toBe(false);
+    expect(data.dirs.map((d) => d.name).sort()).toEqual([
+      "empty-dir",
+      "work",
+    ]);
+    const work = data.dirs.find((d) => d.name === "work");
+    expect(work.readable).toBe(true);
+    expect(work.coverUrl).toContain("0001.jpg");
+  });
+
+  test("includeCovers=false では表紙探索せず coverUrl を付けない", async () => {
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      includeCovers: false,
+    });
+    const work = data.dirs.find((d) => d.name === "work");
+    expect(work.coverUrl).toBeNull();
+    expect(work.readable).toBe(false);
+    expect(work.imageCount).toBe(0);
+  });
+
+  test("ディレクトリアイプのシンボリックリンクを一覧に含める", async () => {
+    const target = path.join(tmpRoot, "link-target");
+    const linkParent = path.join(tmpRoot, "with-link");
+    fs.mkdirSync(target, { recursive: true });
+    fs.mkdirSync(linkParent, { recursive: true });
+    fs.writeFileSync(path.join(target, "0001.jpg"), "x");
+    const linkPath = path.join(linkParent, "via-link");
+    try {
+      fs.symlinkSync(target, linkPath, "junction");
+    } catch (e) {
+      // junction 不可環境では dir symlink を試す
+      fs.symlinkSync(target, linkPath, "dir");
+    }
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "with-link",
+      includeCovers: false,
+    });
+    expect(data.dirs.map((d) => d.name)).toContain("via-link");
+    const inside = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "with-link/via-link",
+      includeCovers: false,
+    });
+    expect(inside.readable).toBe(true);
+    expect(inside.images.map((i) => i.name)).toEqual(["0001.jpg"]);
+  });
+});

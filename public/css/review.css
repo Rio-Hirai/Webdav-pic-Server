@@ -50,7 +50,8 @@
 }
 
 html {
-  scroll-behavior: smooth;
+  /* プログラムからの先頭復帰が「勝手に動く」ように見えるため smooth は使わない */
+  scroll-behavior: auto;
 }
 
 body {
@@ -81,6 +82,7 @@ a {
   backdrop-filter: blur(10px);
   background: var(--panel);
   border-bottom: 1px solid var(--line);
+  padding-top: env(safe-area-inset-top, 0);
 }
 
 body.is-reading .topbar {
@@ -91,28 +93,37 @@ body.is-reading .topbar {
   max-width: 1200px;
   margin: 0 auto;
   min-height: var(--topbar-h);
-  padding: 0.5rem 1rem;
+  padding: 0.5rem 0.75rem;
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  flex-wrap: wrap;
+  gap: 0.5rem 0.65rem;
+  flex-wrap: nowrap;
 }
 
 .brand {
   font-weight: 700;
   letter-spacing: 0.02em;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .crumbs {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 0.25rem;
   align-items: center;
   font-size: 0.85rem;
   color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.crumbs a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 12rem;
 }
 
 .crumbs a:hover {
@@ -122,12 +133,19 @@ body.is-reading .topbar {
 
 .crumbs .sep {
   opacity: 0.45;
+  flex-shrink: 0;
 }
 
-.topbar-actions {
+.topbar-tools,
+.topbar-icons {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.topbar-icons {
+  margin-left: 0;
 }
 
 .toggle {
@@ -230,8 +248,31 @@ body.is-reading .topbar {
 }
 
 a.btn.ghost {
-  display: inline-block;
   text-decoration: none;
+}
+
+/* a.btn.ghost より詳細度を上げ、リンクでも flex 中央揃えを維持する */
+.icon-btn,
+a.btn.ghost.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.35rem;
+  height: 2.35rem;
+  min-width: 2.35rem;
+  min-height: 2.35rem;
+  padding: 0;
+  font-size: 1.05rem;
+  line-height: 1;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+
+.icon-btn .icon-glyph {
+  display: block;
+  line-height: 1;
+  /* 絵文字の視覚的中心をボタン中央へ（わずかに右下補正） */
+  transform: translate(0.06em, 0.05em);
 }
 
 #app {
@@ -342,6 +383,7 @@ body.is-reading #app {
   align-items: center;
   gap: 0.75rem;
   padding: 0.55rem 0.85rem;
+  padding-top: calc(0.55rem + env(safe-area-inset-top, 0px));
   background: rgba(18, 17, 16, 0.88);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -351,6 +393,12 @@ body.is-reading #app {
 .reader-bar .btn.ghost {
   color: #f3efe8;
   border-color: rgba(255, 255, 255, 0.18);
+}
+
+.reader-bar .icon-btn {
+  min-height: 2.35rem;
+  min-width: 2.35rem;
+  padding: 0;
 }
 
 .reader-title {
@@ -384,8 +432,16 @@ body.is-reading #app {
 
 .page-slot {
   position: relative;
-  min-height: 40vh;
+  /* 読み込み前に漫画ページ程度の高さを確保し、画像到着時のレイアウトシフトを抑える */
+  aspect-ratio: 2 / 3;
+  min-height: 0;
   background: linear-gradient(180deg, #1a1816, #0f0e0d);
+  overflow-anchor: none;
+}
+
+.page-slot.is-loaded {
+  aspect-ratio: auto;
+  overflow-anchor: auto;
 }
 
 .page-slot img {
@@ -440,13 +496,86 @@ body.is-reading #app {
     gap: 0.65rem;
   }
 
-  .quality span,
+  .list-row {
+    min-height: 48px;
+    padding: 0.75rem 0.9rem;
+  }
+
+  /*
+   * スマホヘッダー:
+   * 1行目: タイトル（省略なし） + アイコン
+   * 2行目: パンくず + サムネイル/Q
+   */
+  .topbar-inner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "brand icons"
+      "crumbs tools";
+    align-items: center;
+    column-gap: 0.4rem;
+    row-gap: 0.35rem;
+    padding: 0.45rem 0.65rem 0.5rem;
+  }
+
   .brand {
+    grid-area: brand;
+    font-size: 0.95rem;
+    max-width: none;
+    min-width: 0;
+    /* 極端に狭い端末だけ省略。通常幅では全文表示 */
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .topbar-icons {
+    grid-area: icons;
+    gap: 0.15rem;
+    justify-self: end;
+  }
+
+  .crumbs {
+    grid-area: crumbs;
+    display: flex;
+    font-size: 0.75rem;
+    min-width: 0;
+  }
+
+  .crumbs a {
+    max-width: 9rem;
+  }
+
+  .topbar-tools {
+    grid-area: tools;
+    gap: 0.25rem;
+    justify-self: end;
+  }
+
+  .toggle-label {
+    display: none;
+  }
+
+  .quality input {
+    width: 3rem;
+    padding: 0.25rem 0.3rem;
+  }
+
+  .icon-btn,
+  a.btn.ghost.icon-btn {
+    width: 2.15rem;
+    height: 2.15rem;
+    min-width: 2.15rem;
+    min-height: 2.15rem;
     font-size: 0.95rem;
   }
 
   #app {
     padding: 0.75rem 0.65rem 2.5rem;
+    padding-bottom: calc(2.5rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .pages {
+    width: 100%;
   }
 }
 

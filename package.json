@@ -7,6 +7,7 @@
   },
   "scripts": {
     "test": "cross-env NODE_OPTIONS=--localstorage-file=test_storage jest",
+    "test:e2e": "playwright test",
     "start": "node main.js",
     "start:bg": "start /b node main.js",
     "start:min": "start /min node main.js",
@@ -49,6 +50,7 @@
     "webdav-server": "^2.6.2"
   },
   "devDependencies": {
+    "@playwright/test": "^1.61.1",
     "cross-env": "^10.1.0",
     "jest": "^30.3.0"
   },

@@ -25,16 +25,16 @@
       <div class="topbar-inner">
         <a class="brand" href="/review" id="brandLink">作品プレビュー</a>
         <nav class="crumbs" id="crumbs" aria-label="パンくず"></nav>
-        <div class="topbar-actions">
+        <div class="topbar-tools" id="topbarTools">
           <label
             class="toggle"
             title="オフ推奨: 一覧の表紙変換を止めて軽くする。読むときだけ画像を取得"
           >
             <input type="checkbox" id="thumbsToggle" />
-            <span>サムネイル</span>
+            <span class="toggle-label">サムネイル</span>
           </label>
           <label class="quality" title="変換品質（既存 ?q= パラメータ）">
-            Q
+            <span class="quality-label">Q</span>
             <input
               type="number"
               id="qualityInput"
@@ -44,9 +44,34 @@
               value="70"
             />
           </label>
-          <button type="button" class="btn ghost" id="themeToggle">ダーク</button>
-          <button type="button" class="btn ghost" id="btnBack" hidden>戻る</button>
-          <a class="btn ghost" href="/setting">設定</a>
+        </div>
+        <div class="topbar-icons" id="topbarIcons">
+          <button
+            type="button"
+            class="btn ghost icon-btn"
+            id="themeToggle"
+            title="テーマ切替"
+            aria-label="テーマ切替"
+          >
+            <span class="icon-glyph" aria-hidden="true">🌙</span>
+          </button>
+          <button
+            type="button"
+            class="btn ghost icon-btn"
+            id="btnBack"
+            hidden
+            title="戻る"
+            aria-label="戻る"
+          >
+            <span class="icon-glyph" aria-hidden="true">←</span>
+          </button>
+          <a
+            class="btn ghost icon-btn"
+            href="/setting"
+            title="設定"
+            aria-label="設定"
+            ><span class="icon-glyph" aria-hidden="true">⚙</span></a
+          >
         </div>
       </div>
     </header>
@@ -59,7 +84,15 @@
 
       <section id="readerView" class="view" hidden>
         <div class="reader-bar" id="readerBar">
-          <button type="button" class="btn ghost" id="btnCloseReader">一覧へ</button>
+          <button
+            type="button"
+            class="btn ghost icon-btn"
+            id="btnCloseReader"
+            title="一覧へ"
+            aria-label="一覧へ"
+          >
+            <span class="icon-glyph" aria-hidden="true">←</span>
+          </button>
           <span class="reader-title" id="readerTitle"></span>
           <span class="reader-progress" id="readerProgress">0 / 0</span>
         </div>

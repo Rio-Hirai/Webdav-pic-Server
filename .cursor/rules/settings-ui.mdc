@@ -1,0 +1,47 @@
+---
+description: 設定画面 UI（/setting）の構成と API 連携
+globs: public/**/*
+alwaysApply: false
+---
+
+# 設定 UI (`/setting`)
+
+## ファイル構成
+
+| ファイル | 役割 |
+|----------|------|
+| `public/settings.html` | 設定フォーム HTML |
+| `public/js/settings.js` | ロード/保存/統計/テンプレート/ダークモード等のロジック |
+| `public/css/settings.css` | スタイル（ライト/ダーク対応） |
+
+スクリプトは HTML 末尾で `<script src="/setting/js/settings.js" defer></script>` として読み込む（インライン JS に戻さない）。
+
+## API 連携（`settings.js`）
+
+- `GET /setting/data` → フォームへ反映（`loadConfig`）
+- `POST /setting/save` → フォーム値を JSON で送信（`saveConfig`）
+- `GET /setting/stats` → 通信量ダッシュボード（15 秒間隔の自動更新あり）
+- `GET /setting/sysinfo` → CPU/メモリと推奨並列数（UI 上限の動的設定）
+
+保存先はサーバー上の **`config.json`**（UI 文言に `config.txt` とあっても実装は JSON）。
+
+## UI 変更時の注意
+
+- フォームの `name` / `id` は `config.json` のキーと一致させる
+- テンプレート（`IMAGE_TEMPLATE`）変更時は関連スライダー（`PHOTO_SIZE`, `DEFAULT_QUALITY` 等）の連動ロジックを維持
+- 子項目は `.row.child` でインデント。`WEBP_DETAILED_ENABLED` オン時は詳細項目を初期展開
+- CSS 変更は `settings.css` のみ（`settings2.css` は廃止済み）
+- 静的パスは `/setting/css/...`, `/setting/js/...`（`webdav.js` が `public/` をマッピング）
+- 外出しした `public/js/settings.js` は必ず Git 追跡対象に含める。HTML だけ更新して JS を未追跡にしない
+- `innerHTML` で統計やエラーを描画する場合は、入力元が内部生成かエスケープ済みか確認
+- UI の推奨値やテンプレート値は `.core/config.js` の検証範囲から外れないようにする
+
+## 動作確認
+
+```bash
+npm start
+# ブラウザ: http://localhost:{PORT}/setting
+curl http://localhost:{PORT}/setting/data
+```
+
+保存確認では `/setting/save` 後に `config.json` が更新され、サーバー側 getter の実効値が期待通りかも確認する。

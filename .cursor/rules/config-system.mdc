@@ -1,0 +1,58 @@
+---
+description: config.json の読み取り・検証・反映（動的設定）の設計
+globs: "{main.js,.core/config.js,config.json,public/js/settings.js,.core/webdav.js}"
+alwaysApply: false
+---
+
+# 設定システム
+
+## データフロー
+
+```
+config.json
+  → loadConfig() [.core/config.js]
+    → process.env 更新（差分のみログ）
+    → { sharpConfigChanged } を返却
+  → main.js の setInterval（10秒）
+    → sharpConfigChanged なら configureSharp() + reinitializeConcurrency()
+  → getDynamicConfig() / getter で各モジュールが参照
+```
+
+## loadConfig() の責務（.core/config.js）
+
+- `config.json` を読み、`lastConfigValues` と比較して差分のみ `process.env` に反映
+- `validateConfigValue()` で型・範囲を検証（無効値はデフォルト）
+- 戻り値: `{ sharpConfigChanged: boolean }`（`MAX_CONCURRENCY` / `SHARP_MEMORY_LIMIT` / `SHARP_PIXEL_LIMIT` 変更時 true）
+- モジュール読み込み時に初回 `loadConfig()` を 1 回実行
+
+## 監視の所有権（重要）
+
+- **設定ファイルの定期監視は `main.js` のみ**が担当（`CONFIG_WATCH_INTERVAL = 10000`）
+- `.core/config.js` に `setInterval` を追加しない（過去に二重監視があった）
+- `stopConfigMonitoring()` は互換用スタブ（実処理なし）
+
+## 設定 UI 連携
+
+- `public/js/settings.js` の `loadConfig()` は **API 経由**（`GET /setting/data`）。サーバー側 `loadConfig()` とは別関数
+- `POST /setting/save` は `config.json` を直接更新。反映は最大約 10 秒後（ポーリング）
+- `POST /setting/save` は管理操作。認証・アクセス元制限・CSRF 耐性を変更時に確認
+
+## 動的設定の落とし穴
+
+- `loadConfig()` は `process.env` を更新するが、既に module-scope の `const` にコピーされた値は更新されない
+- `MAGICK_PATH` など実行時に変更され得る値は、固定定数ではなく getter 経由で参照する
+- UI に出す推奨値・テンプレート値は `.core/config.js` の検証範囲と一致させる
+
+## 修正時の禁止・推奨
+
+```javascript
+// ❌ config.js に監視ループを追加しない
+setInterval(() => loadConfig(), 10000);
+
+// ✅ main.js で監視し、Sharp 変更時のみ再適用
+const result = loadConfig();
+if (result.sharpConfigChanged) {
+  configureSharp();
+  reinitializeConcurrency();
+}
+```

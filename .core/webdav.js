@@ -654,7 +654,16 @@ function startWebDAV(activeCacheDir) {
           ) {
             const publicDir = path.join(__dirname, "..", "public"); // パスを結合
             const rel = urlPath.slice("/icons".length + 1); // "/icons/"を削除
-            const filePath = path.join(publicDir, "icons", rel); // パスを結合
+            // パストラバーサル防止: ベースディレクトリ外への解決を拒否
+            const iconsBase = path.resolve(publicDir, "icons");
+            const filePath = path.resolve(iconsBase, rel);
+            if (
+              filePath !== iconsBase &&
+              !filePath.startsWith(iconsBase + path.sep)
+            ) {
+              res.writeHead(403);
+              return res.end("Forbidden");
+            }
             try {
               const ext = path.extname(filePath); // ファイル拡張子を取得
               // テキストファイル（.js, .css, .html等）はUTF-8エンコーディングで読み込む
@@ -790,7 +799,16 @@ function startWebDAV(activeCacheDir) {
                 !urlPath.startsWith(SETTING_PREFIX + "/save") // "setting/save"から始まる場合
               ) {
                 const rel = urlPath.slice(SETTING_PREFIX.length + 1); // "setting/"を削除
-                const filePath = path.join(publicDir, rel); // パスを結合
+                // パストラバーサル防止: ベースディレクトリ外への解決を拒否
+                const settingBase = path.resolve(publicDir);
+                const filePath = path.resolve(settingBase, rel);
+                if (
+                  filePath !== settingBase &&
+                  !filePath.startsWith(settingBase + path.sep)
+                ) {
+                  res.writeHead(403);
+                  return res.end("Forbidden");
+                }
                 try {
                   const ext = path.extname(filePath); // ファイル拡張子を取得
                   // テキストファイル（.js, .css, .html等）はUTF-8エンコーディングで読み込む

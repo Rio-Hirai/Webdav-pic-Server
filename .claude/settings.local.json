@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm test *)",
+      "Bash(npm uninstall *)",
+      "Bash(node --check main.js)",
+      "Bash(node --check .core/image.js)",
+      "Bash(node --check .core/webdav.js)",
+      "Bash(node --check .core/cache.js)",
+      "Bash(node --check .core/stats.js)",
+      "Bash(timeout 15 node main.js)",
+      "Bash(netstat -ano)",
+      "Bash(tasklist /FI \"PID eq 104256\")",
+      "Bash(curl -sS -o /dev/null -w \"HTTP %{http_code} time=%{time_total}s\\\\n\" http://localhost:8080/setting/data)",
+      "Bash(curl -sS -X PROPFIND -H \"Depth: 1\" -o /dev/null -w \"PROPFIND HTTP %{http_code} time=%{time_total}s\\\\n\" http://localhost:8080/)",
+      "Bash(curl -sS -I http://localhost:8080/setting/)",
+      "Bash(taskkill /F /PID 104256)",
+      "PowerShell(curl.exe -sS -o NUL -w \"GET / => HTTP %{http_code} time=%{time_total}s`n\" http://localhost:8080/)",
+      "PowerShell(curl.exe -sS -X PROPFIND -H \"Depth: 1\" -o NUL -w \"PROPFIND / => HTTP %{http_code} time=%{time_total}s`n\" http://localhost:8080/)",
+      "PowerShell(curl.exe -sS -o NUL -w \"GET /setting/data => HTTP %{http_code} time=%{time_total}s`n\" http://localhost:8080/setting/data)",
+      "PowerShell(Stop-Process -Id 115232 -Force -ErrorAction SilentlyContinue)",
+      "PowerShell($proc = Start-Process -FilePath \"C:\\\\Program Files\\\\nodejs\\\\node.exe\" -ArgumentList \"F:\\\\WORKSPACE_SSD\\\\Webdav-pic-Server\\\\main.js\" -WindowStyle Hidden -PassThru -RedirectStandardOutput \"F:\\\\WORKSPACE_SSD\\\\Webdav-pic-Server\\\\logs\\\\test_srv2.out\" -RedirectStandardError \"F:\\\\WORKSPACE_SSD\\\\Webdav-pic-Server\\\\logs\\\\test_srv2.err\" -WorkingDirectory \"C:\\\\Program Files\\\\nodejs\"; Start-Sleep -Seconds 3; $first = curl.exe -sS -X PROPFIND -H \"Depth: 1\" --max-time 5 http://localhost:8080/ 2>&1 | Out-String; $first.Substring\\(0, [Math]::Min\\(800, $first.Length\\)\\))",
+      "PowerShell($listing = curl.exe -sS -X PROPFIND -H \"Depth: 1\" --max-time 5 \"http://localhost:8080/%E3%83%AA%E3%83%B3%E3%82%AF%E9%9B%86/\" 2>&1 | Out-String; $imageHref = \\($listing | Select-String -Pattern 'href>\\([^<]+\\\\.\\(jpg|jpeg|png|webp|JPG|JPEG\\)\\)<' -AllMatches\\).Matches | Select-Object -First 5 -ExpandProperty Value; if \\($imageHref\\) { Write-Output $imageHref } else { \\($listing | Select-String -Pattern 'href>\\([^<]+\\)<' -AllMatches\\).Matches | Select-Object -First 6 -ExpandProperty Value })",
+      "Bash(node --check \"F:/WORKSPACE_SSD/Webdav-pic-Server/.core/webdav.js\")",
+      "Bash(node --check \"F:/WORKSPACE_SSD/Webdav-pic-Server/public/js/settings.js\")",
+      "Bash(awk 'NR==1,/^    <script>$/' \"F:/WORKSPACE_SSD/Webdav-pic-Server/public/settings.html\")",
+      "Bash(awk 'NR<=571 { print } NR==572 { print \"    <script src=\\\\\"/setting/js/settings.js\\\\\" defer></script>\" } NR>=2176 { print }' \"F:/WORKSPACE_SSD/Webdav-pic-Server/public/settings.html\")"
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+---
+description: config.json の主要キーと有効範囲（config.js 検証ルール）
+globs: config.json,.core/config.js
+alwaysApply: false
+---
+
+# config.json 主要キー
+
+検証ロジックの正は `.core/config.js` の `validateConfigValue`。以下はよく触るキー。
+
+## サーバー
+
+| キー | 説明 | デフォルト例 |
+|------|------|-------------|
+| `PORT` | 待受ポート | 1901 |
+| `ROOT_PATH` | WebDAV ルート | `Z:/書籍` |
+| `MAX_LIST` | ディレクトリ一覧上限 | 1280 |
+| `SSL_CERT_PATH` / `SSL_KEY_PATH` | HTTPS（空なら HTTP） | — |
+
+## 画像変換
+
+| キー | 範囲 | 備考 |
+|------|------|------|
+| `IMAGE_CONVERSION_ENABLED` | bool | false で通常 WebDAV のみ |
+| `PHOTO_SIZE` | 100–8192 | リサイズ長辺 px |
+| `DEFAULT_QUALITY` | 10–100 | `?q=` 未指定時 |
+| `IMAGE_MODE` | 1–3 | 1=高速, 2=バランス, 3=高圧縮 |
+| `WEBP_EFFORT` / `WEBP_EFFORT_FAST` | 0–6 | モード別 effort |
+| `WEBP_PRESET` | enum | default, photo, picture 等 |
+| `WEBP_REDUCTION_EFFORT` | 0–6 | |
+| `WEBP_DETAILED_ENABLED` | bool | UI 詳細設定の表示 |
+
+## 性能・保護
+
+| キー | 範囲 | 備考 |
+|------|------|------|
+| `MAX_CONCURRENCY` | 1–32 | limiter と Sharp concurrency |
+| `SHARP_MEMORY_LIMIT` | 16–4096 MB | 4096MB 超は無効扱いになり getter のデフォルトへ落ちる |
+| `SHARP_PIXEL_LIMIT` | 1M–1000M | |
+| `CACHE_TTL_MS` | — | ファイルキャッシュ TTL |
+| `CACHE_MIN_SIZE` | — | キャッシュ対象最小バイト |
+| `MEMORY_CACHE_MAX_SIZE_MB` | — | メモリキャッシュ上限 |
+| `PRELOAD_ENABLED` / `PRELOAD_MAX_FILES` / `PRELOAD_CONCURRENCY` | — | 事前変換 |
+| `RATE_LIMIT_*` | — | レート制限・過負荷対策 |
+
+設定変更は 10 秒以内に `loadConfig()` で反映。Sharp 関連の差分は `sharpConfigChanged` で検出。
+
+## 整合性チェック
+
+- `config.json` の実値、設定 UI のテンプレート・推奨値、`validateConfigValue()` の範囲を同期させる
+- 設定を追加したら `keys` 配列（`public/js/settings.js`）とフォーム `id` / `name` を確認
+- 外部コマンドやパス系の設定は、保存後に実際の呼び出し側が新しい値を参照しているか確認

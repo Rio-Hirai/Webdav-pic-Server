@@ -1,0 +1,41 @@
+---
+description: Webdav-pic-Server のモジュール構成と責務分担
+alwaysApply: true
+---
+
+# プロジェクト構成
+
+Node.js **>= 25** / CommonJS。単一プロセスで WebDAV + 要求時画像変換（Sharp → ImageMagick フォールバック）。並列制御は `.core/p-limit-compat.js`（`p-limit` パッケージ非使用）。
+
+## モジュール責務
+
+- `main.js`: 起動、`configureSharp()`、`getSystemInfo()`、**設定監視ループ**、再起動フック
+- `.core/config.js`: `loadConfig()`、`validateConfigValue()`、`getDynamicConfig()` と各種 getter。起動時の初回 `loadConfig()` のみ実行
+- `.core/image.js`: `convertAndRespond()`、`reinitializeConcurrency()`、in-flight デデュープ
+- `.core/webdav.js`: WebDAV ルーティング、`safeResolve`、gzip、304/Range、設定 UI API（`/setting/*`）
+- `.core/cache.js` / `.core/memory-cache.js`: ファイル・メモリキャッシュ、TTL
+- `.core/stats.js`: 通信量統計 → `logs/stats.json`
+- `.core/fs-wrapper.js` / `.core/stack.js`: FS キャッシュラッパー、リクエストスタック
+
+## 設定・エンドポイント
+
+- ランタイム設定の正は **`config.json`**（旧 `config.txt` は廃止。README/UI 文言に残存あり）
+- WebDAV: `http://localhost:{PORT}/`（`ROOT_PATH`）
+- 設定 UI: `/setting` → `public/settings.html`
+- API: `/setting/data`, `/setting/save`, `/setting/stats`, `/setting/sysinfo`
+
+## 開発コマンド
+
+```bash
+npm start    # サーバー起動
+npm test     # Jest
+```
+
+## 変更時のチェックリスト
+
+- 並列数・Sharp メモリ変更 → `main.js` の `configureSharp()` と `.core/image.js` の `reinitializeConcurrency()`
+- キャッシュ変更 → `.core/cache.js` と `.core/webdav.js` のキャッシュキー（SHA-256）・パス長制限
+- セキュリティ変更 → `safeResolve`、URL デコード失敗時の応答、パストラバーサルテスト
+- UI 変更 → `public/settings.html` + `public/js/settings.js` をセットで更新
+- 外部化した UI アセットは Git 追跡対象に含める（未追跡のままにしない）
+- 管理 API 変更 → `/setting/save` の認証・アクセス範囲・CSRF 耐性を確認

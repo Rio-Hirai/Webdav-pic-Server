@@ -1,0 +1,53 @@
+---
+description: .core/ と main.js のモジュール責務・変更時の注意点
+globs: .core/**/*.js,main.js
+alwaysApply: false
+---
+
+# バックエンドモジュール
+
+## モジュール責務
+
+| ファイル | 責務 |
+|----------|------|
+| `config.js` | `config.json` 読込・検証・`getDynamicConfig` / `loadConfig` |
+| `webdav.js` | HTTP/WebDAV サーバー、`safeResolve`、gzip、304/Range、設定 API |
+| `image.js` | `convertAndRespond`、in-flight dedupe、Sharp/ImageMagick 変換 |
+| `cache.js` | ファイルキャッシュ初期化・TTL クリーンアップ |
+| `memory-cache.js` | メモリ上の変換済み画像キャッシュ |
+| `stats.js` | 通信量統計 → `logs/stats.json` |
+| `fs-wrapper.js` | readdir/stat の LRU キャッシュラッパー |
+| `stack.js` | リクエストスタック（FIFO/LIFO） |
+| `p-limit-compat.js` | CommonJS 互換の並列数 limiter |
+| `image-magick-helper.js` | ImageMagick サブプロセス呼び出し |
+
+## データフロー（画像リクエスト）
+
+1. `webdav.js` → パス解決・`IMAGE_EXTS` 判定
+2. キャッシュヒット → ETag/Last-Modified で 304、Range で 206
+3. ミス → `image.js` の `convertAndRespondWithLimit`（limiter + in-flight）
+4. Sharp 失敗 → ImageMagick フォールバック（HEIC は直接ルーティング）
+5. ストリーミング応答 + 原子的キャッシュ書き込み
+
+## 変更時チェックリスト
+
+- **並列処理**: `MAX_CONCURRENCY` (1–32) → `reinitializeConcurrency()` が呼ばれる経路を確認
+- **Sharp**: `SHARP_MEMORY_LIMIT`, `SHARP_PIXEL_LIMIT` → `configureSharp()` 再適用。設定値は `validateConfigValue()` の範囲と一致させる
+- **キャッシュキー**: SHA-256 ハッシュ（Windows パス長制限対策）。キー生成ロジック変更時は既存キャッシュ無効化を想定
+- **セキュリティ**: `Depth: infinity` 拒否、ルート外アクセス拒否、`safeResolve` 必須
+- **管理 API**: `/setting/save` は `config.json` を更新するため、認証なしのまま公開範囲を広げない
+- **動的設定**: `MAGICK_PATH` などは module-scope 定数ではなく getter で読む。`loadConfig()` 後の値が実際に使われるか確認
+- **切断時**: クライアント `close` で Sharp パイプライン破棄（リーク防止）
+- **gzip**: WebDAV テキストレスポンスの圧縮は `webdav.js` ラッパー側に一本化（二重圧縮禁止）
+- **タイマー**: `setInterval` は停止関数を用意するか `.unref()` し、Jest の open handle を残さない
+
+## テスト
+
+対象: `__tests__/*.test.js`。304/Range は `webdav.js` の `__private` ヘルパーを直接テスト。
+
+```bash
+npm test
+# 個別: npx jest __tests__/webdav.test.js
+# npm CLI が壊れている環境では:
+node .\node_modules\jest\bin\jest.js
+```

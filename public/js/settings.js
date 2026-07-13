@@ -100,12 +100,20 @@ let initialConfigJson = null;
 let statsIntervalId = null;
 
 // テーマ切替ヘルパー（ライト/ダーク）
+// フッターはアイコン表示: ダーク中は ☀️（ライトへ）、ライト中は 🌙（ダークへ）
 function applyTheme(theme) {
   if (theme === "dark")
     document.documentElement.setAttribute("data-theme", "dark");
   else document.documentElement.removeAttribute("data-theme");
   safe(() => {
-    if (themeBtn) themeBtn.textContent = theme === "dark" ? "ライト" : "ダーク";
+    if (!themeBtn) return;
+    const glyph = themeBtn.querySelector(".icon-glyph");
+    const icon = theme === "dark" ? "☀️" : "🌙";
+    const label = theme === "dark" ? "ライトモード" : "ダークモード";
+    if (glyph) glyph.textContent = icon;
+    else themeBtn.textContent = icon;
+    themeBtn.title = label;
+    themeBtn.setAttribute("aria-label", `${label}に切替`);
   }, "applyTheme");
 }
 

@@ -13,9 +13,6 @@
     <div class="container">
       <div class="header-row">
         <h1>WebDAV Pic Server — 設定画面</h1>
-        <div class="header-actions">
-          <a class="btn-ghost" href="/review">作品プレビュー</a>
-        </div>
       </div>
       <!-- <div class="header-row">
       <div class="lead">フォームで設定を編集できます。各項目の説明を参照の上、編集してください。編集後は <strong>保存</strong> を押して反映します。</div>
@@ -548,23 +545,50 @@
       </section>
     </div>
 
-    <!-- 固定表示される保存バー -->
+    <!-- 固定表示される保存バー（画面下部フッター） -->
     <!--
-    画面下部にある固定バーには主に以下の操作が含まれます:
+    操作:
       - 再読み込み (btnLoadFixed)
       - 設定の保存 (btnSaveFixed)
+      - プレビューモード (/review への導線)
       - テーマ切替 (themeToggle)
-    ステータス表示は statusFixed に表示されます。
   -->
     <div id="fixedBar" class="fixed-bar" aria-hidden="false">
       <div class="fixed-bar-inner">
-        <button id="btnLoadFixed" class="btn-ghost" type="button">
-          再読み込み
+        <button
+          id="btnLoadFixed"
+          class="btn-ghost icon-btn"
+          type="button"
+          title="再読み込み"
+          aria-label="再読み込み"
+        >
+          <span class="icon-glyph" aria-hidden="true">↻</span>
         </button>
-        <button id="btnSaveFixed" class="btn-primary" type="button">
-          保存
+        <button
+          id="btnSaveFixed"
+          class="btn-primary icon-btn"
+          type="button"
+          title="保存"
+          aria-label="保存"
+        >
+          <span class="icon-glyph" aria-hidden="true">💾</span>
         </button>
-        <button id="themeToggle" class="btn-ghost" type="button">ダーク</button>
+        <a
+          id="previewModeLink"
+          class="btn-ghost"
+          href="/review"
+          title="作品プレビュー画面を開く"
+          >プレビューモード</a
+        >
+        <button
+          id="themeToggle"
+          class="btn-ghost icon-btn"
+          type="button"
+          title="ダークモード"
+          aria-label="ダークモードに切替"
+        >
+          <span class="icon-glyph" aria-hidden="true">🌙</span>
+        </button>
       </div>
     </div>
     <div

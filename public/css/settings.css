@@ -375,12 +375,31 @@ body, .card, pre { transition: background-color 220ms ease, color 220ms ease, bo
 /* 固定バー内のボタンスタイル */
 .fixed-bar .btn-primary{background:var(--accent);color:#fff;border:none;padding:12px 16px;border-radius:6px}
 .fixed-bar .btn-ghost{background:var(--ghost-bg);color:var(--text);border:1px solid transparent;padding:12px 16px}
-/* 固定バー内のステータス表示 */
+/* 固定バー内のアイコンボタン（再読み込み／保存／テーマ） */
+.fixed-bar .icon-btn{
+	display:inline-flex;
+	align-items:center;
+	justify-content:center;
+	width:2.75rem;
+	height:2.75rem;
+	min-width:2.75rem;
+	min-height:2.75rem;
+	padding:0;
+	font-size:1.15rem;
+	line-height:1;
+	border-radius:50%;
+	flex:0 0 auto;
+}
+.fixed-bar .icon-btn .icon-glyph{
+	display:block;
+	line-height:1;
+	/* 絵文字の視覚的中心をボタン中央へ */
+	transform:translate(0.06em,0.05em);
+}
 
-/* テーマトグルを固定バーの右端にピン留め */
-/* テーマ切り替えボタンの配置
-   - 右端に固定してアクセスしやすく */
-.fixed-bar #themeToggle { margin-left: auto; }
+/* プレビュー導線＋テーマを固定バー右端に寄せる
+   （再読み込み／保存との間にスペーサー） */
+.fixed-bar #previewModeLink { margin-left: auto; }
 
 /* 統計セクション */
 .stats-card{margin-top:24px}
@@ -407,15 +426,21 @@ body, .card, pre { transition: background-color 220ms ease, color 220ms ease, bo
 
 /* モバイル向け固定バーの最適化 */
 @media (max-width:600px){
-	/* 固定バー内部のスペーシング調整 */
 	.fixed-bar-inner{padding:0 6px;gap:6px}
-	/* ボタンをフル幅に拡張してタッチしやすく */
-	.fixed-bar .btn-primary{flex:1}
-	.fixed-bar .btn-ghost{flex:1}
-	/* 小さな画面でテーマトグルボタンを少し狭めて、全幅にまたがらないようにする */
-	/* テーマトグルのサイズ制限
-	   - 最小60px、最大100pxで適切なサイズを保持 */
-	.fixed-bar #themeToggle{ flex: 0 0 auto; min-width: 60px; max-width: 100px; padding: 12px 16px; }
+	/* 文言リンクのみ伸縮。アイコンボタンは正方形を維持 */
+	.fixed-bar .btn-ghost:not(.icon-btn){flex:1}
+	.fixed-bar #previewModeLink{
+		flex:1;
+		text-align:center;
+		padding:12px 10px;
+		white-space:nowrap;
+	}
+	.fixed-bar .icon-btn{
+		width:2.85rem;
+		height:2.85rem;
+		min-width:2.85rem;
+		min-height:2.85rem;
+	}
 }
 
 /* Toggle switch minimal styles (settings.html から移動) */

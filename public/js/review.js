@@ -9,6 +9,11 @@
 (function () {
   "use strict";
 
+  // SPA で一覧スクロールを自前管理するため、ブラウザ標準の履歴スクロール復元は無効化
+  if ("scrollRestoration" in history) {
+    history.scrollRestoration = "manual";
+  }
+
   const STORAGE_QUALITY = "review.quality";
   const STORAGE_THUMBS = "review.thumbs";
   const STORAGE_PROGRESS = "review.progress.";
@@ -44,6 +49,49 @@
    * このとき「一覧へ」は戻るスワイプと同じ history.back() で親一覧へ戻る。
    */
   let readerCanHistoryBack = false;
+
+  /** 一覧パス → scrollY。戻るスワイプで再現する */
+  const browseScrollByPath = new Map();
+  /** popstate（戻る/進む）の次の一覧表示では保存位置を復元する */
+  let restoreBrowseScrollOnNext = false;
+  /** 同一パス再描画（サムネ切替等）ではスクロールを維持する */
+  let keepBrowseScrollOnNext = false;
+  let browseScrollSaveRaf = 0;
+  /** フォルダ遷移開始〜描画完了まで、中間 scrollY で記憶を上書きしない */
+  let browseScrollSaveLocked = false;
+
+  /**
+   * 一覧のスクロール位置を現在パスに紐づけて記憶する。
+   * hash 変更後はブラウザが先に scrollY を動かすことがあるため、
+   * 遷移中は lock してクリック時点の値を守る。
+   */
+  function saveCurrentBrowseScroll(forceY) {
+    if (!els.browseView || els.browseView.hidden) return;
+    if (els.readerView && !els.readerView.hidden) return;
+    if (!current) return;
+    if (browseScrollSaveLocked && typeof forceY !== "number") return;
+    const key = current.path || "";
+    const y =
+      typeof forceY === "number" ? forceY : window.scrollY || 0;
+    // hash 遷移直後の 0 で、既に持っている有意な位置を消さない
+    if (
+      typeof forceY !== "number" &&
+      y === 0 &&
+      browseScrollByPath.has(key) &&
+      browseScrollByPath.get(key) > 0
+    ) {
+      return;
+    }
+    browseScrollByPath.set(key, y);
+  }
+
+  function scheduleSaveBrowseScroll() {
+    if (browseScrollSaveRaf) return;
+    browseScrollSaveRaf = requestAnimationFrame(() => {
+      browseScrollSaveRaf = 0;
+      saveCurrentBrowseScroll();
+    });
+  }
 
   function getQuality() {
     const n = Number(els.qualityInput.value);
@@ -144,6 +192,18 @@
   }
 
   /**
+   * from → to が一覧の「上位へ戻る」遷移か（戻るスワイプ・親パンくず相当）。
+   * popstate が来ない hash 遷移でもスクロール復元するために使う。
+   */
+  function isBrowseBackNavigation(fromPath, toPath) {
+    const from = fromPath || "";
+    const to = toPath || "";
+    if (from === to) return false;
+    if (to === "") return from !== "";
+    return from.startsWith(to + "/");
+  }
+
+  /**
    * リーダー終了（「一覧へ」・Esc 共通）。
    * フォルダから自動突入したときは history.back() で戻るスワイプと同じ動作にする。
    */
@@ -151,6 +211,7 @@
     if (els.readerView.hidden) return;
     if (readerCanHistoryBack) {
       readerCanHistoryBack = false;
+      restoreBrowseScrollOnNext = true;
       history.back();
       return;
     }
@@ -158,7 +219,7 @@
       current && current.parent != null
         ? current.parent
         : parentPathOf(parseHash().path);
-    navigate("browse", parent, { replace: true });
+    navigate("browse", parent, { restoreScroll: true });
   }
 
   function escapeHtml(s) {
@@ -212,18 +273,57 @@
     document.body.classList.add("is-reading");
   }
 
+  /**
+   * 一覧表示時のスクロール制御。
+   * - 前進: 先頭へ
+   * - 戻るスワイプ / 明示 restore: 保存位置へ
+   * - 同一パス再描画: 位置維持
+   */
+  function resetBrowseScroll() {
+    window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+  }
+
+  function applyBrowseScroll(pathKey) {
+    const key = pathKey || "";
+    browseScrollSaveLocked = false;
+    if (restoreBrowseScrollOnNext) {
+      const y = browseScrollByPath.has(key) ? browseScrollByPath.get(key) : 0;
+      restoreBrowseScrollOnNext = false;
+      keepBrowseScrollOnNext = false;
+      const apply = () => window.scrollTo({ top: y, left: 0, behavior: "auto" });
+      apply();
+      requestAnimationFrame(() => {
+        apply();
+        requestAnimationFrame(apply);
+      });
+      return;
+    }
+    if (keepBrowseScrollOnNext) {
+      keepBrowseScrollOnNext = false;
+      return;
+    }
+    resetBrowseScroll();
+  }
+
   function renderBrowse(data) {
     current = data;
     renderCrumbs(data.path || "");
     els.btnBack.hidden = !data.path;
     els.btnBack.onclick = () => {
-      navigate("browse", data.parent || "");
+      // 戻るスワイプと同じく履歴を戻し、親のスクロール位置を再現する
+      restoreBrowseScrollOnNext = true;
+      if (window.history.length > 1) {
+        history.back();
+        return;
+      }
+      navigate("browse", data.parent || "", { restoreScroll: true });
     };
 
     if (!data.dirs.length && !data.images.length) {
       els.browseStatus.textContent = "このフォルダは空です。";
       els.dirGrid.innerHTML = "";
       els.dirGrid.className = "grid";
+      applyBrowseScroll(data.path || "");
       return;
     }
 
@@ -290,6 +390,7 @@
         navigate("read", btn.getAttribute("data-read-path") || "");
       });
     });
+    applyBrowseScroll(data.path || "");
   }
 
   function destroyReader() {
@@ -531,6 +632,9 @@
   }
 
   async function navigate(mode, path, opts) {
+    if (opts && opts.restoreScroll) {
+      restoreBrowseScrollOnNext = true;
+    }
     setHash(mode, path || "", opts);
     await syncFromHash();
   }
@@ -540,6 +644,22 @@
   async function syncFromHash() {
     const seq = ++syncSeq;
     const { mode, path } = parseHash();
+    const prevPath = current ? current.path || "" : "";
+    const nextPath = path || "";
+
+    // 遷移前の一覧スクロールを記憶（戻るスワイプ用）
+    saveCurrentBrowseScroll();
+
+    if (restoreBrowseScrollOnNext || isBrowseBackNavigation(prevPath, nextPath)) {
+      restoreBrowseScrollOnNext = true;
+    } else if (prevPath === nextPath && mode !== "read") {
+      keepBrowseScrollOnNext = true;
+    } else {
+      // 前進で入る先の古い位置は捨て、先頭から表示する
+      browseScrollByPath.delete(nextPath);
+      keepBrowseScrollOnNext = false;
+    }
+
     els.browseStatus.textContent = "読み込み中…";
     try {
       const data = await fetchBrowse(path);
@@ -550,6 +670,8 @@
         data.images.length > 0 &&
         data.dirs.length === 0;
       if (isImageLeaf || (mode === "read" && data.readable && data.images.length)) {
+        // 親一覧のスクロール記憶は維持。復元フラグは戻るまで持ち越す
+        keepBrowseScrollOnNext = false;
         current = data;
         renderCrumbs(data.path || "");
         if (mode !== "read") {
@@ -558,6 +680,7 @@
           readerCanHistoryBack = true;
         }
         openReader(data);
+        browseScrollSaveLocked = false;
         return;
       }
       readerCanHistoryBack = false;
@@ -573,6 +696,7 @@
       showBrowse();
       els.dirGrid.innerHTML = "";
       els.browseStatus.textContent = `読み込みに失敗しました: ${e.message}`;
+      applyBrowseScroll(nextPath);
     }
   }
 
@@ -627,7 +751,35 @@
   }
 
   window.addEventListener("hashchange", scheduleSyncFromHistory);
-  window.addEventListener("popstate", scheduleSyncFromHistory);
+  window.addEventListener("popstate", () => {
+    // 戻る/進むでは一覧スクロールを再現する
+    restoreBrowseScrollOnNext = true;
+    scheduleSyncFromHistory();
+  });
+
+  // スクロール中に随時保存（hash 変更で scrollY が 0 になる前の位置を残す）
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (els.readerView && !els.readerView.hidden) return;
+      scheduleSaveBrowseScroll();
+    },
+    { passive: true }
+  );
+
+  // フォルダリンク押下の瞬間に位置を確定し、遷移中の上書きをロック
+  if (els.dirGrid) {
+    els.dirGrid.addEventListener(
+      "click",
+      (ev) => {
+        if (ev.target.closest("a[data-path], a.card, a.list-row")) {
+          saveCurrentBrowseScroll();
+          browseScrollSaveLocked = true;
+        }
+      },
+      true
+    );
+  }
 
   // Esc でリーダー終了（「一覧へ」と同じ）
   window.addEventListener("keydown", (ev) => {

@@ -59,6 +59,14 @@
   /** フォルダ遷移開始〜描画完了まで、中間 scrollY で記憶を上書きしない */
   let browseScrollSaveLocked = false;
 
+  /** 一覧の段階描画トークン（遷移で古い rAF チャンクを破棄） */
+  let browseRenderToken = 0;
+  /** @type {number} */
+  let browseChunkRaf = 0;
+  /** 段階描画の先頭即時件数 / 以降の 1 フレームあたり件数 */
+  const BROWSE_CHUNK_FIRST = 80;
+  const BROWSE_CHUNK_STEP = 80;
+
   /**
    * 一覧のスクロール位置を現在パスに紐づけて記憶する。
    * hash 変更後はブラウザが先に scrollY を動かすことがあるため、
@@ -292,7 +300,98 @@
     resetBrowseScroll();
   }
 
+  /**
+   * 進行中の一覧チャンク描画を止める（別フォルダへ遷移したとき）。
+   */
+  function cancelBrowseChunkRender() {
+    browseRenderToken += 1;
+    if (browseChunkRaf) {
+      cancelAnimationFrame(browseChunkRaf);
+      browseChunkRaf = 0;
+    }
+  }
+
+  /**
+   * フォルダ 1 件分の HTML（カード or テキスト行）。
+   * @param {object} d
+   * @param {boolean} showThumbs
+   * @returns {string}
+   */
+  function dirEntryHtml(d, showThumbs) {
+    const badge = d.readable
+      ? `<span class="badge">読める</span>`
+      : d.imageCount
+        ? `<span class="badge muted">${d.imageCount}枚</span>`
+        : "";
+    const href = `#${escapeHtml(new URLSearchParams({ path: d.path }).toString())}`;
+    if (showThumbs) {
+      const cover = d.coverUrl
+        ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(d.coverUrl)}" alt="" />`
+        : `<div class="cover placeholder" aria-hidden="true"></div>`;
+      return `
+          <a class="card" href="${href}" data-path="${escapeHtml(d.path)}">
+            ${cover}
+            <div class="card-body">
+              <div class="card-title">${escapeHtml(d.name)}</div>
+              ${badge}
+            </div>
+          </a>`;
+    }
+    // テキスト行のみ。img を置かないので WebP 変換リクエストが発生しない
+    return `
+          <a class="list-row" href="${href}" data-path="${escapeHtml(d.path)}">
+            <div class="card-title">${escapeHtml(d.name)}</div>
+            ${badge || `<span class="list-meta">フォルダ</span>`}
+          </a>`;
+  }
+
+  /**
+   * 直下画像プレビュー / ヒント行の HTML（dirs の後に一度だけ付与）。
+   * @param {object} data
+   * @param {boolean} showThumbs
+   * @returns {string}
+   */
+  function browseTailHtml(data, showThumbs) {
+    const parts = [];
+    if (showThumbs) {
+      for (const img of data.images.slice(0, 48)) {
+        parts.push(`
+          <button type="button" class="card image-card" data-read-path="${escapeHtml(data.path || "")}">
+            <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(img.url)}" alt="${escapeHtml(img.name)}" />
+            <div class="card-body">
+              <div class="card-title">${escapeHtml(img.name)}</div>
+            </div>
+          </button>`);
+      }
+      if (data.images.length > 48) {
+        parts.push(`<p class="more-hint">他 ${data.images.length - 48} 枚</p>`);
+      }
+    } else if (data.images.length && data.dirs.length) {
+      parts.push(
+        `<p class="more-hint">直下に画像 ${data.images.length} 枚（サブフォルダもあるため一覧表示）</p>`
+      );
+    }
+    return parts.join("");
+  }
+
+  function bindImageCards() {
+    els.dirGrid.querySelectorAll(".image-card").forEach((btn) => {
+      if (btn.dataset.bound === "1") return;
+      btn.dataset.bound = "1";
+      btn.addEventListener("click", () => {
+        navigate("read", btn.getAttribute("data-read-path") || "");
+      });
+    });
+  }
+
+  /**
+   * 一覧を先頭即時＋ rAF チャンクで描画する。
+   * 大量フォルダでも先頭が見えた時点で操作可能にし、完了後にスクロール復元を再適用する。
+   */
   function renderBrowse(data) {
+    cancelBrowseChunkRender();
+    const token = browseRenderToken;
+
     current = data;
     renderCrumbs(data.path || "");
     els.btnBack.hidden = !data.path;
@@ -317,67 +416,66 @@
     els.browseStatus.textContent = "";
     const showThumbs = thumbsEnabled();
     els.dirGrid.className = showThumbs ? "grid" : "list";
-    const html = [];
 
-    for (const d of data.dirs) {
-      const badge = d.readable
-        ? `<span class="badge">読める</span>`
-        : d.imageCount
-          ? `<span class="badge muted">${d.imageCount}枚</span>`
-          : "";
-      const href = `#${escapeHtml(new URLSearchParams({ path: d.path }).toString())}`;
+    const dirs = data.dirs;
+    const pathKey = data.path || "";
+    // 戻る復元フラグは先頭描画前に一度だけ消費する（チャンク完了時は保存 Y を再適用）
+    const needRestoreAfterChunks = restoreBrowseScrollOnNext;
+    const restoreY = needRestoreAfterChunks
+      ? browseScrollByPath.has(pathKey)
+        ? browseScrollByPath.get(pathKey)
+        : 0
+      : 0;
+    const keepScroll = keepBrowseScrollOnNext;
 
-      if (showThumbs) {
-        const cover = d.coverUrl
-          ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(d.coverUrl)}" alt="" />`
-          : `<div class="cover placeholder" aria-hidden="true"></div>`;
-        html.push(`
-          <a class="card" href="${href}" data-path="${escapeHtml(d.path)}">
-            ${cover}
-            <div class="card-body">
-              <div class="card-title">${escapeHtml(d.name)}</div>
-              ${badge}
-            </div>
-          </a>`);
-      } else {
-        // テキスト行のみ。img を置かないので WebP 変換リクエストが発生しない
-        html.push(`
-          <a class="list-row" href="${href}" data-path="${escapeHtml(d.path)}">
-            <div class="card-title">${escapeHtml(d.name)}</div>
-            ${badge || `<span class="list-meta">フォルダ</span>`}
-          </a>`);
+    const firstEnd = Math.min(BROWSE_CHUNK_FIRST, dirs.length);
+    const firstHtml = [];
+    for (let i = 0; i < firstEnd; i++) {
+      firstHtml.push(dirEntryHtml(dirs[i], showThumbs));
+    }
+    const tailReady = firstEnd >= dirs.length;
+    els.dirGrid.innerHTML =
+      firstHtml.join("") + (tailReady ? browseTailHtml(data, showThumbs) : "");
+    if (tailReady) bindImageCards();
+
+    applyBrowseScroll(pathKey);
+
+    if (firstEnd >= dirs.length) return;
+
+    let offset = firstEnd;
+
+    function appendChunk() {
+      if (token !== browseRenderToken) return;
+      browseChunkRaf = 0;
+      const end = Math.min(offset + BROWSE_CHUNK_STEP, dirs.length);
+      const chunk = [];
+      for (let i = offset; i < end; i++) {
+        chunk.push(dirEntryHtml(dirs[i], showThumbs));
+      }
+      offset = end;
+      const done = offset >= dirs.length;
+      if (done) chunk.push(browseTailHtml(data, showThumbs));
+      els.dirGrid.insertAdjacentHTML("beforeend", chunk.join(""));
+      if (done) bindImageCards();
+
+      if (!done) {
+        browseChunkRaf = requestAnimationFrame(appendChunk);
+        return;
+      }
+
+      // チャンク完了後に戻る復元を再適用（途中フレームではユーザー操作を邪魔しない）
+      if (needRestoreAfterChunks && !keepScroll) {
+        const apply = () =>
+          window.scrollTo({ top: restoreY, left: 0, behavior: "auto" });
+        apply();
+        requestAnimationFrame(() => {
+          if (token !== browseRenderToken) return;
+          apply();
+        });
       }
     }
 
-    // 直下画像: サムネイル ON 時のみプレビュー（葉フォルダは自動でリーダーへ遷移）
-    if (showThumbs) {
-      for (const img of data.images.slice(0, 48)) {
-        html.push(`
-          <button type="button" class="card image-card" data-read-path="${escapeHtml(data.path || "")}">
-            <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(img.url)}" alt="${escapeHtml(img.name)}" />
-            <div class="card-body">
-              <div class="card-title">${escapeHtml(img.name)}</div>
-            </div>
-          </button>`);
-      }
-      if (data.images.length > 48) {
-        html.push(
-          `<p class="more-hint">他 ${data.images.length - 48} 枚</p>`
-        );
-      }
-    } else if (data.images.length && data.dirs.length) {
-      html.push(
-        `<p class="more-hint">直下に画像 ${data.images.length} 枚（サブフォルダもあるため一覧表示）</p>`
-      );
-    }
-
-    els.dirGrid.innerHTML = html.join("");
-    els.dirGrid.querySelectorAll(".image-card").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        navigate("read", btn.getAttribute("data-read-path") || "");
-      });
-    });
-    applyBrowseScroll(data.path || "");
+    browseChunkRaf = requestAnimationFrame(appendChunk);
   }
 
   function destroyReader() {
@@ -630,6 +728,8 @@
 
   async function syncFromHash() {
     const seq = ++syncSeq;
+    // 前フォルダの段階描画が残らないようにする
+    cancelBrowseChunkRender();
     const { mode, path } = parseHash();
     const prevPath = current ? current.path || "" : "";
     const nextPath = path || "";
@@ -679,6 +779,7 @@
         : "作品プレビュー";
     } catch (e) {
       if (seq !== syncSeq) return;
+      cancelBrowseChunkRender();
       destroyReader();
       showBrowse();
       els.dirGrid.innerHTML = "";

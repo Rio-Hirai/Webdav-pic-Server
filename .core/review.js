@@ -10,10 +10,15 @@
  * - カテゴリ → 作品 → 連番画像
  * - カテゴリ → シリーズ → 作品 → 連番画像
  * 葉フォルダに画像があれば「読める作品」、なければディレクトリ閲覧のみ。
+ *
+ * 大量サブフォルダ向け:
+ * - ジャンクション / シンボリックリンクの stat は p-limit で並列化
+ * - browse 結果は短命メモリキャッシュ（戻る操作・連打向け）
  */
 
 const fs = require("fs");
 const path = require("path");
+const pLimit = require("./p-limit-compat");
 
 /** WebDAV 側 IMAGE_EXTS と揃える（レビュー対象として列挙する拡張子） */
 const REVIEW_IMAGE_EXTS = new Set([
@@ -28,6 +33,20 @@ const REVIEW_IMAGE_EXTS = new Set([
   ".heif",
   ".webp",
 ]);
+
+/** ジャンクション判定の同時 stat 数（遠隔ドライブ向け） */
+const SYMLINK_STAT_CONCURRENCY = 32;
+
+/** browse 結果キャッシュ TTL / 上限（長期保持はしない） */
+const BROWSE_CACHE_TTL_MS = 10_000;
+const BROWSE_CACHE_MAX = 64;
+
+/**
+ * browse 短命キャッシュ。
+ * キー順 = 挿入順（Map）で、上限超過時は最古から破棄する簡易 LRU。
+ * @type {Map<string, { expires: number, data: object }>}
+ */
+const browseCache = new Map();
 
 /**
  * 自然順比較用キー（0001.jpg < 0002.jpg < 00010.jpg、全角数字も考慮）。
@@ -116,18 +135,66 @@ function isImageName(name) {
 }
 
 /**
- * 指定ディレクトリ直下のエントリを列挙する。
- * readable=true のとき、画像を自然順ですべて images に含める（縦スクロール用）。
- *
- * @param {object} opts
- * @param {string} opts.rootPath - WebDAV ROOT_PATH
- * @param {string} [opts.relPath=""] - ROOT からの相対パス
- * @param {number} [opts.maxList=1280] - ディレクトリ名の上限（MAX_LIST 相当）
- * @param {boolean} [opts.includeCovers=false] - true のとき子フォルダを読んで表紙 URL / 枚数を付与。
- *   大量カテゴリでは子 readdir が重いため、サムネイルなし UI では false を推奨。
- * @returns {Promise<object>} browse 結果 JSON
+ * browse キャッシュキー。
+ * @param {string} rootPath
+ * @param {string} relPath
+ * @param {boolean} includeCovers
+ * @param {number} maxList
+ * @returns {string}
  */
-async function browseDirectory({
+function browseCacheKey(rootPath, relPath, includeCovers, maxList) {
+  return `${rootPath}\0${relPath || ""}\0${includeCovers ? "1" : "0"}\0${maxList}`;
+}
+
+/**
+ * TTL 内のキャッシュを返す。ヒット時は LRU のため末尾へ移動。
+ * @param {string} key
+ * @returns {object|null}
+ */
+function getBrowseCache(key) {
+  const hit = browseCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expires) {
+    browseCache.delete(key);
+    return null;
+  }
+  browseCache.delete(key);
+  browseCache.set(key, hit);
+  return hit.data;
+}
+
+/**
+ * browse 結果を短命キャッシュへ格納する。
+ * @param {string} key
+ * @param {object} data
+ */
+function setBrowseCache(key, data) {
+  if (browseCache.has(key)) browseCache.delete(key);
+  browseCache.set(key, {
+    expires: Date.now() + BROWSE_CACHE_TTL_MS,
+    data,
+  });
+  while (browseCache.size > BROWSE_CACHE_MAX) {
+    const oldest = browseCache.keys().next().value;
+    browseCache.delete(oldest);
+  }
+}
+
+/** テスト用: browse 短命キャッシュを空にする */
+function clearBrowseCache() {
+  browseCache.clear();
+}
+
+/**
+ * 指定ディレクトリ直下のエントリを列挙する（キャッシュなし本体）。
+ * @param {object} opts
+ * @param {string} opts.rootPath
+ * @param {string} [opts.relPath=""]
+ * @param {number} [opts.maxList=1280]
+ * @param {boolean} [opts.includeCovers=false]
+ * @returns {Promise<object>}
+ */
+async function browseDirectoryUncached({
   rootPath,
   relPath = "",
   maxList = 1280,
@@ -157,6 +224,8 @@ async function browseDirectory({
   const dirents = await fs.promises.readdir(abs, { withFileTypes: true });
   const dirs = [];
   const imageNames = [];
+  /** @type {import("fs").Dirent[]} */
+  const symlinkEnts = [];
 
   for (const d of dirents) {
     if (d.name === "desktop.ini" || d.name.startsWith(".")) continue;
@@ -167,16 +236,30 @@ async function browseDirectory({
       continue;
     }
     if (d.isSymbolicLink()) {
-      try {
-        const st = await fs.promises.stat(path.join(abs, d.name));
-        if (st.isDirectory()) dirs.push(d.name);
-        else if (st.isFile() && isImageName(d.name)) imageNames.push(d.name);
-      } catch (_) {
-        /* 壊れたリンクは一覧から除外 */
-      }
+      symlinkEnts.push(d);
       continue;
     }
     if (d.isFile() && isImageName(d.name)) imageNames.push(d.name);
+  }
+
+  // ジャンクション多数時の直列 await を避け、同時数を制限して並列 stat する
+  if (symlinkEnts.length > 0) {
+    const limit = pLimit(SYMLINK_STAT_CONCURRENCY);
+    await Promise.all(
+      symlinkEnts.map((d) =>
+        limit(async () => {
+          try {
+            const linkSt = await fs.promises.stat(path.join(abs, d.name));
+            if (linkSt.isDirectory()) dirs.push(d.name);
+            else if (linkSt.isFile() && isImageName(d.name)) {
+              imageNames.push(d.name);
+            }
+          } catch (_) {
+            /* 壊れたリンクは一覧から除外 */
+          }
+        })
+      )
+    );
   }
 
   const sortedDirs = naturalSortNames(dirs).slice(0, maxList);
@@ -272,6 +355,39 @@ async function browseDirectory({
   };
 }
 
+/**
+ * 指定ディレクトリ直下のエントリを列挙する。
+ * readable=true のとき、画像を自然順ですべて images に含める（縦スクロール用）。
+ * 短命キャッシュ付き（TTL 約 10 秒）。
+ *
+ * @param {object} opts
+ * @param {string} opts.rootPath - WebDAV ROOT_PATH
+ * @param {string} [opts.relPath=""] - ROOT からの相対パス
+ * @param {number} [opts.maxList=1280] - ディレクトリ名の上限（MAX_LIST 相当）
+ * @param {boolean} [opts.includeCovers=false] - true のとき子フォルダを読んで表紙 URL / 枚数を付与。
+ *   大量カテゴリでは子 readdir が重いため、サムネイルなし UI では false を推奨。
+ * @returns {Promise<object>} browse 結果 JSON
+ */
+async function browseDirectory({
+  rootPath,
+  relPath = "",
+  maxList = 1280,
+  includeCovers = false,
+}) {
+  const key = browseCacheKey(rootPath, relPath, includeCovers, maxList);
+  const cached = getBrowseCache(key);
+  if (cached) return cached;
+
+  const data = await browseDirectoryUncached({
+    rootPath,
+    relPath,
+    maxList,
+    includeCovers,
+  });
+  setBrowseCache(key, data);
+  return data;
+}
+
 module.exports = {
   REVIEW_IMAGE_EXTS,
   naturalSortKey,
@@ -280,4 +396,6 @@ module.exports = {
   resolveUnderRoot,
   toRelPath,
   browseDirectory,
+  clearBrowseCache,
+  BROWSE_CACHE_TTL_MS,
 };

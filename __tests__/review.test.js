@@ -1,6 +1,7 @@
 /**
  * 作品プレビュー一覧ロジックの単体テスト。
- * 受け入れ観点: 自然順・ROOT 外拒否・画像葉の readable 判定。
+ * 受け入れ観点: 自然順・ROOT 外拒否・画像葉の readable 判定・
+ * ジャンクション列挙・短命キャッシュ HIT。
  */
 const fs = require("fs");
 const os = require("os");
@@ -10,6 +11,7 @@ const {
   toUrlPath,
   resolveUnderRoot,
   browseDirectory,
+  clearBrowseCache,
 } = require("../.core/review");
 
 describe("review helpers", () => {
@@ -46,6 +48,7 @@ describe("browseDirectory", () => {
   let tmpRoot;
 
   beforeEach(() => {
+    clearBrowseCache();
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "review-browse-"));
     fs.mkdirSync(path.join(tmpRoot, "cat", "work"), { recursive: true });
     fs.writeFileSync(path.join(tmpRoot, "cat", "work", "0002.jpg"), "x");
@@ -54,6 +57,7 @@ describe("browseDirectory", () => {
   });
 
   afterEach(() => {
+    clearBrowseCache();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
@@ -121,5 +125,54 @@ describe("browseDirectory", () => {
     });
     expect(inside.readable).toBe(true);
     expect(inside.images.map((i) => i.name)).toEqual(["0001.jpg"]);
+  });
+
+  test("短命キャッシュ HIT では同一オブジェクトを返す", async () => {
+    const a = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      includeCovers: false,
+    });
+    const b = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      includeCovers: false,
+    });
+    expect(b).toBe(a);
+    expect(b.dirs.map((d) => d.name).sort()).toEqual(["empty-dir", "work"]);
+  });
+
+  test("clearBrowseCache 後は再読込になる", async () => {
+    const a = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      includeCovers: false,
+    });
+    clearBrowseCache();
+    const b = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      includeCovers: false,
+    });
+    expect(b).not.toBe(a);
+    expect(b.dirs.map((d) => d.name).sort()).toEqual(
+      a.dirs.map((d) => d.name).sort()
+    );
+  });
+
+  test("多数サブフォルダでも maxList まで列挙できる", async () => {
+    const many = path.join(tmpRoot, "many");
+    fs.mkdirSync(many, { recursive: true });
+    for (let i = 0; i < 120; i++) {
+      fs.mkdirSync(path.join(many, `folder-${String(i).padStart(3, "0")}`));
+    }
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "many",
+      maxList: 100,
+      includeCovers: false,
+    });
+    expect(data.dirs).toHaveLength(100);
+    expect(data.dirs[0].name).toBe("folder-000");
   });
 });

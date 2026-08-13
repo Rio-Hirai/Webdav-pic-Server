@@ -19,6 +19,34 @@ async function clickVisibleFolder(page) {
   });
 }
 
+/**
+ * 段階描画が落ち着き、スクロール可能な高さになるまで待つ。
+ * 先頭チャンク直後に scrollTo すると高不足で scrollY=0 のままになるため。
+ */
+async function waitForBrowseListReady(
+  page,
+  { minCount = 40, minHeight = 2000 } = {}
+) {
+  await expect(
+    page.locator("#dirGrid a.list-row, #dirGrid a.card").first()
+  ).toBeVisible({
+    timeout: 30_000,
+  });
+  await page.waitForFunction(
+    ({ minCount: mc, minHeight: mh }) => {
+      const n = document.querySelectorAll(
+        "#dirGrid a.list-row, #dirGrid a.card"
+      ).length;
+      const h = document.body.scrollHeight;
+      const status = document.getElementById("browseStatus");
+      const busy = status && /読み込み中/.test(status.textContent || "");
+      return !busy && n >= mc && h >= mh;
+    },
+    { minCount, minHeight },
+    { timeout: 30_000 }
+  );
+}
+
 test.describe("作品プレビュー browse scroll", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
@@ -33,10 +61,9 @@ test.describe("作品プレビュー browse scroll", () => {
       .first();
     await expect(category).toBeVisible({ timeout: 15_000 });
     await category.click();
-    await page.waitForTimeout(500);
 
+    await waitForBrowseListReady(page);
     const workLinks = page.locator("#dirGrid a.list-row, #dirGrid a.card");
-    await expect(workLinks.first()).toBeVisible({ timeout: 15_000 });
     const count = await workLinks.count();
     expect(count).toBeGreaterThan(5);
 
@@ -64,15 +91,18 @@ test.describe("作品プレビュー browse scroll", () => {
       .first();
     await expect(category).toBeVisible({ timeout: 15_000 });
     await category.click();
-    await page.waitForTimeout(500);
 
-    await expect(
-      page.locator("#dirGrid a.list-row, #dirGrid a.card").first()
-    ).toBeVisible({ timeout: 15_000 });
+    await waitForBrowseListReady(page);
 
-    await page.evaluate(() => window.scrollTo(0, 1200));
-    await page.waitForTimeout(200);
-    const savedY = await page.evaluate(() => window.scrollY);
+    // 段階描画完了後も稀にレイアウト確定前があるため、到達するまで scroll を繰り返す
+    const savedY = await page.evaluate(async () => {
+      for (let i = 0; i < 20; i++) {
+        window.scrollTo(0, 1200);
+        await new Promise((r) => requestAnimationFrame(r));
+        if (window.scrollY >= 400) return window.scrollY;
+      }
+      return window.scrollY;
+    });
     expect(savedY).toBeGreaterThan(400);
 
     await clickVisibleFolder(page);
@@ -82,7 +112,8 @@ test.describe("作品プレビュー browse scroll", () => {
     expect(childY).toBeLessThan(40);
 
     await page.goBack();
-    await page.waitForTimeout(800);
+    await waitForBrowseListReady(page, { minCount: 40, minHeight: 1500 });
+    await page.waitForTimeout(300);
 
     await expect(page.locator("#browseView")).toBeVisible();
     const restoredY = await page.evaluate(() => window.scrollY);

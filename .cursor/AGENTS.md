@@ -33,7 +33,9 @@ Node.js 単一プロセスの WebDAV 画像変換サーバー。Sharp 主体、H
 
 ## レビュー由来の既知リスク
 
-- `/setting/save` は設定を書き換える管理 API。認証、バインドアドレス、CSRF 耐性を変更時に確認する
+- `/setting/save` は `sanitizeConfigForSave()` で `validateConfigValue` を通す。応答は従来どおり HTTP 200 / 本文 `"OK"`。認証・バインドは未変更
+- 事前変換はフォルダ全件スキップではなく先頭 `PRELOAD_MAX_FILES` 枚。Sharp 作業は `conversionLimit` 共有（ディスクキャッシュヒットは枠を使わない）
+- gzip は全文バッファのまま level 5（threshold 判定は維持）
 - `SHARP_MEMORY_LIMIT` の検証範囲は 16–8192MB（設定 UI・sysinfo の推奨上限と一致）。範囲外は getter デフォルトへ落ちる
 - `MAGICK_PATH` は UI から編集できるため、実行時参照が固定定数になっていないか確認する
 - Jest で open handle が出る場合は `.core/cache.js` などの定期タイマーを優先して確認する

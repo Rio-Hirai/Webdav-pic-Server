@@ -36,6 +36,7 @@ jest.mock("../.core/image", () => ({
   convertAndRespond: jest.fn(),
   convertAndRespondWithLimit: jest.fn(),
   buildConversionCacheKeyFromSettings: jest.fn(() => "test-cache-key"),
+  runWithConversionLimit: jest.fn((fn) => fn()),
 }));
 
 jest.mock("../.core/stats", () => ({
@@ -129,5 +130,16 @@ describe("WebDAV Server (WebDAVサーバー)", () => {
     expect(webdav.__private.decodeUrlPath("/%ZZ")).toBeNull();
     expect(webdav.__private.decodeUrlPath("/%E0%A4%A")).toBeNull();
     expect(webdav.__private.decodeUrlPath("")).toBe("");
+  });
+
+  /**
+   * フィクスチャ: 全文バッファ gzip は維持。level 9 は CPU が重いので 5。
+   */
+  test("gzip オプションは level 5 で windowBits 15 を維持すること", () => {
+    expect(webdav.__private.GZIP_OPTIONS).toEqual({
+      level: 5,
+      memLevel: 8,
+      windowBits: 15,
+    });
   });
 });

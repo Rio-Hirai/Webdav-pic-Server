@@ -275,6 +275,100 @@ function validateConfigValue(key, value, defaultValue) {
 }
 
 /**
+ * /setting/save で範囲外の値が来たときの最終フォールバック。
+ * validateConfigValue の defaultValue に不正値を渡すと、そのままファイルへ残る。
+ * getter のデフォルトと揃える（未掲載キーは incoming を default に使う）。
+ */
+const CONFIG_SAVE_FALLBACKS = {
+  COMPRESSION_ENABLED: true,
+  COMPRESSION_THRESHOLD: 0.3,
+  PORT: 1901,
+  ROOT_PATH: "Z:/書籍",
+  MAX_LIST: 1280,
+  IMAGE_CONVERSION_ENABLED: true,
+  PHOTO_SIZE: 1024,
+  DEFAULT_QUALITY: 70,
+  IMAGE_MODE: 2,
+  CACHE_TTL_MS: 5 * 60 * 1000,
+  CACHE_MIN_SIZE: 1 * 1024 * 1024,
+  MAX_CONCURRENCY: 16,
+  SHARP_MEMORY_LIMIT: 256,
+  SHARP_PIXEL_LIMIT: 50000000,
+  WEBP_EFFORT: 1,
+  WEBP_EFFORT_FAST: 0,
+  WEBP_PRESET: "default",
+  WEBP_REDUCTION_EFFORT: 0,
+  WEBP_DETAILED_ENABLED: true,
+  RATE_LIMIT_ENABLED: true,
+  RATE_LIMIT_REQUESTS: 50,
+  RATE_LIMIT_WINDOW_MS: 60000,
+  RATE_LIMIT_QUEUE_SIZE: 100,
+  EMERGENCY_DISABLE_RATE_LIMIT: false,
+  STACK_MAX_SIZE: 250,
+  STACK_PROCESSING_DELAY_MS: 3,
+  MAGICK_PATH: "magick",
+  PRELOAD_ENABLED: true,
+  PRELOAD_MAX_FILES: 50,
+  PRELOAD_CONCURRENCY: 5,
+  MEMORY_CACHE_MAX_SIZE_MB: 512,
+};
+
+function configValuesEquivalent(a, b) {
+  if (a === b) return true;
+  if (typeof a === "boolean" || typeof b === "boolean") {
+    return String(a).toLowerCase() === String(b).toLowerCase();
+  }
+  if (
+    (typeof a === "number" || typeof b === "number") &&
+    a !== "" &&
+    b !== "" &&
+    !Number.isNaN(Number(a)) &&
+    !Number.isNaN(Number(b))
+  ) {
+    return Number(a) === Number(b);
+  }
+  return String(a) === String(b);
+}
+
+/**
+ * UI / API から来た設定を validateConfigValue で正規化する。
+ * 不正値は previous（既存 config.json）を優先し、それも不正なら CONFIG_SAVE_FALLBACKS。
+ * HTTP 200 と本文 "OK" は変えない（呼び出し側の契約）。
+ * @param {object} incoming
+ * @param {object} [previous]
+ * @returns {object}
+ */
+function sanitizeConfigForSave(incoming, previous) {
+  const prev = previous && typeof previous === "object" ? previous : {};
+  const sanitized = {};
+
+  for (const [key, rawValue] of Object.entries(incoming || {})) {
+    const hardcoded = Object.prototype.hasOwnProperty.call(
+      CONFIG_SAVE_FALLBACKS,
+      key
+    )
+      ? CONFIG_SAVE_FALLBACKS[key]
+      : rawValue;
+
+    let previousCandidate = hardcoded;
+    if (Object.prototype.hasOwnProperty.call(prev, key)) {
+      previousCandidate = validateConfigValue(key, prev[key], hardcoded);
+    }
+
+    const nextValue = validateConfigValue(key, rawValue, previousCandidate);
+    sanitized[key] = nextValue;
+
+    if (!configValuesEquivalent(rawValue, nextValue)) {
+      logger.warn(
+        `[設定保存] ${key}: ${JSON.stringify(rawValue)} → ${JSON.stringify(nextValue)}`
+      );
+    }
+  }
+
+  return sanitized;
+}
+
+/**
  * 動的設定読み込み関数
  * config.jsonから設定を読み込み、環境変数を動的に更新
  */
@@ -600,6 +694,8 @@ module.exports = {
   logger, // ロガー
   MAGICK_CMD, // ImageMagickコマンド
   getDynamicConfig, // 動的設定読み込み関数
+  validateConfigValue, // 設定値検証
+  sanitizeConfigForSave, // /setting/save 用の正規化
   loadConfig, // 設定ファイル読み込み関数
   stopConfigMonitoring, // 設定監視停止関数
   getCompressionEnabled, // 圧縮機能の有効/無効制御

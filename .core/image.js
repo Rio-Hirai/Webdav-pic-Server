@@ -65,6 +65,73 @@ function reinitializeConcurrency() {
   logger.info(`[並列制御再初期化] 最大並列数: ${newConcurrency}`);
 }
 
+/**
+ * 事前変換など HTTP 以外の Sharp 作業も本体 limiter を通す。
+ * preload 専用 limiter と足すと MAX_CONCURRENCY を超えていた。
+ */
+function runWithConversionLimit(fn) {
+  return conversionLimit(fn);
+}
+
+/**
+ * Readable を 2 本の PassThrough に分岐する。
+ * 同一ソースへ stream.pipeline を二重接続すると、片方終了でソースが destroy される。
+ * @param {import("stream").Readable} source
+ * @returns {{ a: import("stream").PassThrough, b: import("stream").PassThrough }}
+ */
+function teeReadable(source) {
+  const a = new PassThrough();
+  const b = new PassThrough();
+  let paused = false;
+  let waitingA = false;
+  let waitingB = false;
+
+  const tryResume = () => {
+    if (!paused || waitingA || waitingB) return;
+    paused = false;
+    source.resume();
+  };
+
+  source.on("data", (chunk) => {
+    const okA = a.destroyed ? true : a.write(chunk);
+    const okB = b.destroyed ? true : b.write(chunk);
+    if ((!okA || !okB) && !paused) {
+      paused = true;
+      source.pause();
+      if (!okA) {
+        waitingA = true;
+        a.once("drain", () => {
+          waitingA = false;
+          tryResume();
+        });
+      }
+      if (!okB) {
+        waitingB = true;
+        b.once("drain", () => {
+          waitingB = false;
+          tryResume();
+        });
+      }
+    }
+  });
+  source.once("end", () => {
+    if (!a.destroyed) a.end();
+    if (!b.destroyed) b.end();
+  });
+  source.once("error", (err) => {
+    a.destroy(err);
+    b.destroy(err);
+  });
+  const onDestGone = () => {
+    if (a.destroyed && b.destroyed && !source.destroyed) {
+      source.destroy();
+    }
+  };
+  a.once("close", onDestGone);
+  b.once("close", onDestGone);
+  return { a, b };
+}
+
 // 初回ログ出力
 logger.info(
   `[画像変換並列制御] 最大並列数: ${getMaxConcurrency()}, in-flight管理: 有効`
@@ -580,14 +647,15 @@ async function convertAndRespond({
 
             const writeStream = fs.createWriteStream(tmpPath); // 一時ファイルへの書き込みストリーム
 
-            // ImageMagickの標準出力を一時ファイルとレスポンスの両方にストリーミング
-            pipeline(magick.stdout, writeStream).catch((e) => {
+            // ImageMagick の stdout をキャッシュとレスポンスへ分岐（pipeline 二重接続はしない）
+            const { a: cacheSide, b: resSide } = teeReadable(magick.stdout);
+            pipeline(cacheSide, writeStream).catch((e) => {
               if (!handlePrematureClose(e, magick, displayPath, "magick->tmp pipeline")) {
                 logger.error(`[magick->tmp pipeline error] ${e.message}`);
               }
               // キャッシュ書き込み失敗時はキャッシュなしで続行
             });
-            magick.stdout.pipe(res, { end: false }); // レスポンスは手動で終了
+            resSide.pipe(res, { end: false }); // レスポンスは手動で終了
 
             // ImageMagickの標準出力エラーハンドリング
             magick.stdout.on("error", (err) => {
@@ -798,8 +866,9 @@ async function convertAndRespond({
           }
         });
 
-        // ストリーミング処理の設定（エラーハンドリング付き）
-        pipeline(pass, writeStream).catch((e) => {
+        // 同一 PassThrough への pipeline 二重接続はしない（片方が終わるとソースが destroy される）
+        const { a: cacheSide, b: resSide } = teeReadable(pass);
+        pipeline(cacheSide, writeStream).catch((e) => {
           // Premature closeエラーは頻発するため、ログレベルを調整
           if (e.message && e.message.includes("Premature close")) {
             logger.info(`[cache write pipeline] ${e.message}`);
@@ -808,7 +877,7 @@ async function convertAndRespond({
           }
           // キャッシュ書き込み失敗時はレスポンス継続
         }); // キャッシュ書き込み
-        pipeline(pass, res).catch((e) => {
+        pipeline(resSide, res).catch((e) => {
           // Premature closeエラーは頻発するため、ログレベルを調整
           if (e.message && e.message.includes("Premature close")) {
             logger.info(`[response pipeline] ${e.message}`);
@@ -998,14 +1067,14 @@ async function convertAndRespond({
 
           const writeStream = fs.createWriteStream(tmpPath); // 一時ファイルに書き込み
 
-          // ImageMagickの標準出力を一時ファイルとレスポンスの両方にストリーミング
-            pipeline(magick.stdout, writeStream).catch((e) => {
+          const { a: cacheSide, b: resSide } = teeReadable(magick.stdout);
+            pipeline(cacheSide, writeStream).catch((e) => {
               if (!handlePrematureClose(e, magick, displayPath, "magick->tmp pipeline")) {
                 logger.error(`[magick->tmp pipeline error] ${e.message}`);
               }
               // キャッシュ書き込み失敗時はレスポンス継続
             }); // キャッシュ書き込み
-          magick.stdout.pipe(res, { end: false }); // レスポンスは手動で終了
+          resSide.pipe(res, { end: false }); // レスポンスは手動で終了
 
           // 書き込み完了時の原子的リネーム処理
           writeStream.on("finish", async () => {
@@ -1189,14 +1258,14 @@ async function convertHeicWithImageMagick({
 
         const writeStream = fs.createWriteStream(tmpPath); // 一時ファイルへの書き込みストリーム
 
-            // ImageMagickの標準出力を一時ファイルとレスポンスの両方にストリーミング
-            pipeline(magick.stdout, writeStream).catch((e) => {
+            const { a: cacheSide, b: resSide } = teeReadable(magick.stdout);
+            pipeline(cacheSide, writeStream).catch((e) => {
               if (!handlePrematureClose(e, magick, displayPath, "HEIC magick->tmp pipeline")) {
                 logger.error(`[HEIC magick->tmp pipeline error] ${e.message}`);
               }
               // キャッシュ書き込み失敗時はキャッシュなしで続行
             });
-        magick.stdout.pipe(res, { end: false }); // レスポンスは手動で終了
+        resSide.pipe(res, { end: false }); // レスポンスは手動で終了
 
         // ImageMagickの標準出力エラーハンドリング
         magick.stdout.on("error", (err) => {
@@ -1447,4 +1516,6 @@ module.exports = {
   buildConversionCacheKey,
   buildConversionCacheKeyFromSettings,
   getSharpTimeoutMs,
+  runWithConversionLimit,
+  teeReadable,
 };

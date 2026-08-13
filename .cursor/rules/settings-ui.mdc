@@ -19,7 +19,7 @@ alwaysApply: false
 ## API 連携（`settings.js`）
 
 - `GET /setting/data` → フォームへ反映（`loadConfig`）
-- `POST /setting/save` → フォーム値を JSON で送信（`saveConfig`）
+- `POST /setting/save` → フォーム値を JSON で送信（`saveConfig`）。サーバーは `sanitizeConfigForSave` で検証し、成功時は本文 `"OK"`（UI は `r.ok` のみ見る）
 - `GET /setting/stats` → 通信量ダッシュボード（15 秒間隔の自動更新あり）
 - `GET /setting/sysinfo` → CPU/メモリと推奨並列数（UI 上限の動的設定）
 

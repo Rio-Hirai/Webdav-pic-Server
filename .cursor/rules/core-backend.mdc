@@ -35,10 +35,11 @@ alwaysApply: false
 - **Sharp**: `SHARP_MEMORY_LIMIT`, `SHARP_PIXEL_LIMIT` → `configureSharp()` 再適用。設定値は `validateConfigValue()` の範囲と一致させる
 - **キャッシュキー**: SHA-256 ハッシュ（Windows パス長制限対策）。キー生成ロジック変更時は既存キャッシュ無効化を想定
 - **セキュリティ**: `Depth: infinity` 拒否、ルート外アクセス拒否、`safeResolve` 必須
-- **管理 API**: `/setting/save` は `config.json` を更新するため、認証なしのまま公開範囲を広げない
+- **管理 API**: `/setting/save` は `sanitizeConfigForSave` で検証してから `config.json` を更新する。応答 `"OK"` は維持。認証なしのまま公開範囲を広げない
+- **gzip**: WebDAV テキストレスポンスの圧縮は `webdav.js` ラッパー側に一本化（二重圧縮禁止）。level は 5（全文バッファは維持）
+- **事前変換**: 先頭 `PRELOAD_MAX_FILES` 枚。変換本体は `runWithConversionLimit` で HTTP 変換と枠を共有する
 - **動的設定**: `MAGICK_PATH` などは module-scope 定数ではなく getter で読む。`loadConfig()` 後の値が実際に使われるか確認
 - **切断時**: クライアント `close` で Sharp パイプライン破棄（リーク防止）
-- **gzip**: WebDAV テキストレスポンスの圧縮は `webdav.js` ラッパー側に一本化（二重圧縮禁止）
 - **タイマー**: `setInterval` は停止関数を用意するか `.unref()` し、Jest の open handle を残さない
 
 ## テスト

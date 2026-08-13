@@ -164,6 +164,29 @@ describe("Image Conversion (画像変換)", () => {
     expect(image.getSharpTimeoutMs(99)).toBe(75000);
   });
 
+  /**
+   * フィクスチャ: 2 チャンクを両出力へ複製。片側だけ読むと背圧で止まるので両方消費する。
+   */
+  test("teeReadable は同じデータを 2 本へ渡すこと", async () => {
+    const { Readable } = require("stream");
+    const source = Readable.from([Buffer.from("ab"), Buffer.from("cd")]);
+    const { a, b } = image.teeReadable(source);
+    const collect = (s) =>
+      new Promise((resolve, reject) => {
+        const chunks = [];
+        s.on("data", (c) => chunks.push(c));
+        s.on("end", () => resolve(Buffer.concat(chunks)));
+        s.on("error", reject);
+      });
+    const [left, right] = await Promise.all([collect(a), collect(b)]);
+    expect(left.toString()).toBe("abcd");
+    expect(right.toString()).toBe("abcd");
+  });
+
+  test("runWithConversionLimit は渡した関数の戻り値を返すこと", async () => {
+    await expect(image.runWithConversionLimit(async () => 7)).resolves.toBe(7);
+  });
+
   afterAll(() => {
     if (image.stopInFlightMonitoring) {
       image.stopInFlightMonitoring();

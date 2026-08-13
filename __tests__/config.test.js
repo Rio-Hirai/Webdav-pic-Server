@@ -81,4 +81,28 @@ describe("Config Validation (設定検証)", () => {
     process.env.SHARP_MEMORY_LIMIT = "15";
     expect(getDynamicConfig("SHARP_MEMORY_LIMIT", 256)).toBe(256);
   });
+
+  /**
+   * フィクスチャ: 既存 MAX_CONCURRENCY=8 が正当。100 は 1-32 外なので 8 に戻す。
+   * 既存も 99 ならハードコード既定 16。未知キーは維持。
+   */
+  test("sanitizeConfigForSave は範囲外を既存値、既存も不正なら既定へ戻すこと", () => {
+    const { sanitizeConfigForSave } = config;
+
+    const withPrevious = sanitizeConfigForSave(
+      { MAX_CONCURRENCY: 100, DEFAULT_QUALITY: 10 },
+      { MAX_CONCURRENCY: 8, DEFAULT_QUALITY: 10 }
+    );
+    expect(withPrevious.MAX_CONCURRENCY).toBe(8);
+    expect(withPrevious.DEFAULT_QUALITY).toBe(10);
+
+    const bothInvalid = sanitizeConfigForSave(
+      { MAX_CONCURRENCY: 100 },
+      { MAX_CONCURRENCY: 99 }
+    );
+    expect(bothInvalid.MAX_CONCURRENCY).toBe(16);
+
+    const unknown = sanitizeConfigForSave({ CUSTOM_FLAG: "keep" }, {});
+    expect(unknown.CUSTOM_FLAG).toBe("keep");
+  });
 });

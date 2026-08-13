@@ -238,33 +238,9 @@ class MemoryCache {
 const memoryCache = new MemoryCache();
 
 /**
- * フォルダ内の画像ファイル数をカウント
- * @param {string} folderPath - フォルダパス
- * @returns {Promise<number>} 画像ファイル数
- */
-async function countImageFilesInFolder(folderPath) {
-  const IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".heic", ".heif"];
-  let count = 0;
-
-  try {
-    const entries = await fs.promises.readdir(folderPath, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isFile()) {
-        const ext = path.extname(entry.name).toLowerCase();
-        if (IMAGE_EXTS.includes(ext)) {
-          count++;
-        }
-      }
-    }
-  } catch (err) {
-    logger.warn(`[事前変換] フォルダ読み込みエラー: ${folderPath} - ${err.message}`);
-  }
-
-  return count;
-}
-
-/**
- * フォルダ内の画像ファイルを取得
+ * フォルダ内の画像ファイルを先頭から最大 maxFiles 件取得する。
+ * 以前は全件カウントして上限以上ならフォルダごとスキップしていたが、
+ * 大フォルダほど事前変換されない逆転が起きるため、常に先頭 N 枚を対象にする。
  * @param {string} folderPath - フォルダパス
  * @param {number} maxFiles - 最大ファイル数
  * @returns {Promise<string[]>} 画像ファイルパスの配列
@@ -310,22 +286,11 @@ async function preloadFolderImages(folderPath, convertFunction, getCacheKeyFunct
     return;
   }
 
-  // 最大ファイル数を取得
   const maxFiles = memoryCache.getPreloadMaxFiles();
-
-  // フォルダ内の全画像ファイル数をカウント
-  const totalImageCount = await countImageFilesInFolder(folderPath);
-
-  // ファイル数が設定枚数以上の場合は事前変換をスキップ
-  if (totalImageCount >= maxFiles) {
-    // logger.info(
-    //   `[事前変換スキップ] フォルダ: ${folderPath}, ファイル数: ${totalImageCount} (設定値: ${maxFiles}以上)`
-    // );
+  const imageFiles = await getImageFilesInFolder(folderPath, maxFiles);
+  if (imageFiles.length === 0) {
     return;
   }
-
-  // 画像ファイルを取得（実際のファイル数が設定値未満の場合のみ）
-  const imageFiles = await getImageFilesInFolder(folderPath, maxFiles);
 
   // 事前変換中フラグを設定
   memoryCache.preloadingFolders.add(folderPath);
@@ -337,7 +302,8 @@ async function preloadFolderImages(folderPath, convertFunction, getCacheKeyFunct
   };
   memoryCache.preloadCancellers.set(folderPath, cancel);
 
-  // 事前変換専用の並列制限を設定（メイン処理に影響を与えないように）
+  // 同時に conversionLimit へ並べる本数の上限。ここを外すと PRELOAD_MAX_FILES 件が
+  // 一度に本体キューへ入り、ユーザー変換を待たせる。
   const preloadConcurrency = memoryCache.getPreloadConcurrency();
   const preloadLimit = pLimit(preloadConcurrency);
 
@@ -456,4 +422,5 @@ async function preloadFolderImages(folderPath, convertFunction, getCacheKeyFunct
 module.exports = {
   memoryCache,
   preloadFolderImages,
+  getImageFilesInFolder,
 };

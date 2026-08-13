@@ -34,10 +34,16 @@ const {
   getWebpPreset, // WebP preset 設定
   getWebpReductionEffort, // WebP reduction effort 設定
   getSharpPixelLimit, // Sharpピクセル制限
+  sanitizeConfigForSave, // /setting/save の検証
 } = require("./config"); // 設定管理モジュール
 
 // 画像変換モジュール
-const { convertAndRespond, convertAndRespondWithLimit, buildConversionCacheKeyFromSettings } = require("./image"); // 画像変換モジュール
+const {
+  convertAndRespond,
+  convertAndRespondWithLimit,
+  buildConversionCacheKeyFromSettings,
+  runWithConversionLimit,
+} = require("./image"); // 画像変換モジュール
 const {
   recordImageTransfer,
   recordTextCompression,
@@ -71,6 +77,12 @@ function decodeUrlPath(urlPath) {
     return null;
   }
 }
+
+/**
+ * PROPFIND 等の全文 gzip。level 9 は CPU が重いので 5。
+ * ストリーミング gzip にはしない（ヘッダ確定後の Content-Encoding 判定を維持）。
+ */
+const GZIP_OPTIONS = { level: 5, memLevel: 8, windowBits: 15 };
 
 function isNotModified(req, headers) {
   const etag = headers.ETag || headers.Etag;
@@ -1059,14 +1071,22 @@ function startWebDAV(activeCacheDir) {
                   try {
                     const obj = JSON.parse(body || "{}"); // ボディをJSONパース
 
-                    // バリデーション等は必要ならここで行う
+                    let previous = {};
+                    try {
+                      previous = JSON.parse(
+                        await fs.promises.readFile(cfgPath, "utf8")
+                      );
+                    } catch {
+                      previous = {};
+                    }
+                    const sanitized = sanitizeConfigForSave(obj, previous);
 
                     // 安全のため、必ず JSON 文字列形式で書き込む
                     // アトミックな書き込み: 一時ファイルに書いてからリネーム
                     const tmpCfgPath = cfgPath + ".tmp";
                     await fs.promises.writeFile(
                       tmpCfgPath,
-                      JSON.stringify(obj, null, 2),
+                      JSON.stringify(sanitized, null, 2),
                       "utf8"
                     );
                     await fs.promises.rename(tmpCfgPath, cfgPath);
@@ -1309,7 +1329,8 @@ function startWebDAV(activeCacheDir) {
                         .catch(() => null);
                     }
 
-                    // 変換処理を実行（Sharpを使用）
+                    // Sharp 本体だけ conversionLimit を共有。ディスクキャッシュヒットは枠を使わない。
+                    return await runWithConversionLimit(async () => {
                     const imageMode = getImageMode();
                     const isFast = imageMode === 1;
                     const imageQuality = getDefaultQuality();
@@ -1359,13 +1380,11 @@ function startWebDAV(activeCacheDir) {
                       reductionEffort: reductionEffortVal,
                     });
 
-                    // Bufferに変換
                     const buffer = await transformer
                       .toBuffer()
                       .catch(() => null);
                     if (!buffer) return null;
 
-                    // キャッシュファイルに保存（オプション）
                     if (imageCachePath) {
                       try {
                         const tmpPath =
@@ -1383,6 +1402,7 @@ function startWebDAV(activeCacheDir) {
                     }
 
                     return buffer;
+                    });
                   } catch (err) {
                     // 変換エラーは無視
                     return null;
@@ -1742,11 +1762,7 @@ function startWebDAV(activeCacheDir) {
                   // 圧縮処理
                   zlib.gzip(
                     fullData, // 圧縮対象データ
-                    {
-                      level: 9, // 圧縮レベル
-                      memLevel: 9, // メモリレベル
-                      windowBits: 15, // ウィンドウビット
-                    },
+                    GZIP_OPTIONS,
                     (err, compressed) => {
                       // 圧縮処理
                       if (res.headersSent && res.finished) return; // レスポンスが既に終了している場合は何もしない
@@ -1879,5 +1895,6 @@ module.exports = {
     parseRange,
     handleConditionalAndRange,
     decodeUrlPath,
+    GZIP_OPTIONS,
   },
 };

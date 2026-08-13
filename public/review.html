@@ -66,9 +66,23 @@
       </div>
     </header>
 
+    <!--
+      読み込み中は一覧を消さずオーバーレイで出す（JS 起動前の初回表示も含む）。
+      空フォルダ / 失敗は #browseStatus の本文メッセージのまま。
+    -->
+    <div
+      id="loadingOverlay"
+      class="loading-overlay"
+      aria-hidden="false"
+    >
+      <p class="loading-overlay-card" role="status" aria-live="polite">
+        読み込み中…
+      </p>
+    </div>
+
     <main id="app">
       <section id="browseView" class="view">
-        <p class="status" id="browseStatus">読み込み中…</p>
+        <p class="status" id="browseStatus"></p>
         <div class="grid" id="dirGrid"></div>
       </section>
 
@@ -91,6 +105,7 @@
       </section>
     </main>
 
+    <script src="/review/js/review-load-queue.js" defer></script>
     <script src="/review/js/review.js" defer></script>
   </body>
 </html>

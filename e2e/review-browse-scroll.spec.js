@@ -38,8 +38,8 @@ async function waitForBrowseListReady(
         "#dirGrid a.list-row, #dirGrid a.card"
       ).length;
       const h = document.body.scrollHeight;
-      const status = document.getElementById("browseStatus");
-      const busy = status && /読み込み中/.test(status.textContent || "");
+      const overlay = document.getElementById("loadingOverlay");
+      const busy = overlay && !overlay.hidden;
       return !busy && n >= mc && h >= mh;
     },
     { minCount, minHeight },

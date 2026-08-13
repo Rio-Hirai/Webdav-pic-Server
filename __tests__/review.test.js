@@ -99,6 +99,20 @@ describe("browseDirectory", () => {
     expect(work.imageCount).toBe(0);
   });
 
+  /**
+   * フィクスチャ: cat 直下に cover.jpg と work/。UI の「直下を読む」はこの両方を前提にする。
+   */
+  test("画像とサブフォルダが混在するフォルダは両方返すこと", async () => {
+    fs.writeFileSync(path.join(tmpRoot, "cat", "cover.jpg"), "x");
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+    });
+    expect(data.dirs.length).toBeGreaterThan(0);
+    expect(data.images.map((i) => i.name)).toEqual(["cover.jpg"]);
+    expect(data.readable).toBe(true);
+  });
+
   test("ディレクトリアイプのシンボリックリンクを一覧に含める", async () => {
     const target = path.join(tmpRoot, "link-target");
     const linkParent = path.join(tmpRoot, "with-link");

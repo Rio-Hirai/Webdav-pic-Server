@@ -4,6 +4,9 @@
  * - /review/api/browse でフォルダ階層を辿る
  * - 画像は ROOT 相対の既存 URL を img で要求し、サーバー側 WebP 変換をそのまま使う
  * - 品質・サイズは ?q= を付けず DEFAULT_QUALITY / PHOTO_SIZE に統一する
+ * - 読み込み中は全画面オーバーレイ。空フォルダ / 失敗は #browseStatus
+ * - リーダー画像は同時 6 枚まで（全ページ一斉 src はしない）
+ * - 混在フォルダはサムネイル OFF でも「直下を読む」導線を出す
  * - WebDAV クライアント向け挙動には触れない（別プレフィックスの閲覧専用）
  */
 
@@ -27,6 +30,7 @@
     btnBack: document.getElementById("btnBack"),
     browseView: document.getElementById("browseView"),
     browseStatus: document.getElementById("browseStatus"),
+    loadingOverlay: document.getElementById("loadingOverlay"),
     dirGrid: document.getElementById("dirGrid"),
     readerView: document.getElementById("readerView"),
     readerBar: document.getElementById("readerBar"),
@@ -66,6 +70,26 @@
   /** 段階描画の先頭即時件数 / 以降の 1 フレームあたり件数 */
   const BROWSE_CHUNK_FIRST = 80;
   const BROWSE_CHUNK_STEP = 80;
+  /** リーダーが同時に変換 GET を投げる上限。MAX_CONCURRENCY より小さくする。 */
+  const PAGE_LOAD_CONCURRENCY = 6;
+  /** @type {AbortController | null} */
+  let browseAbort = null;
+  /** @type {number} */
+  let resumeScrollTimer = 0;
+  const pageLoadQueue = (
+    typeof ReviewLoadQueue !== "undefined" && ReviewLoadQueue.createPageLoadQueue
+      ? ReviewLoadQueue.createPageLoadQueue
+      : function (n, fn) {
+          return {
+            enqueue(slot, onSettled) {
+              fn(slot, onSettled || function () {});
+            },
+            clear() {},
+          };
+        }
+  )(PAGE_LOAD_CONCURRENCY, function (slot, done) {
+    loadPageSlot(slot, done);
+  });
 
   /**
    * 一覧のスクロール位置を現在パスに紐づけて記憶する。
@@ -242,18 +266,34 @@
     els.crumbs.innerHTML = nodes.join("");
   }
 
-  async function fetchBrowse(relPath) {
+  /**
+   * 読み込み中オーバーレイの表示切替。
+   * 連打で古い syncFromHash が終わっても、新しい要求が生きていれば消さない。
+   * @param {boolean} visible
+   */
+  function setLoadingOverlay(visible) {
+    const el = els.loadingOverlay;
+    if (!el) return;
+    el.hidden = !visible;
+    el.setAttribute("aria-hidden", visible ? "false" : "true");
+  }
+
+  function fetchBrowse(relPath) {
+    if (browseAbort) browseAbort.abort();
+    browseAbort = new AbortController();
     const qs = new URLSearchParams({ path: relPath || "" });
     // サーバー側の表紙探索も thumbs 連動（オフ時は子 readdir を省略）
     if (thumbsEnabled()) qs.set("thumbs", "1");
-    const res = await fetch(`/review/api/browse?${qs.toString()}`, {
+    return fetch(`/review/api/browse?${qs.toString()}`, {
       headers: { Accept: "application/json" },
+      signal: browseAbort.signal,
+    }).then(async (res) => {
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      return res.json();
     });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `HTTP ${res.status}`);
-    }
-    return res.json();
   }
 
   function showBrowse() {
@@ -347,12 +387,19 @@
 
   /**
    * 直下画像プレビュー / ヒント行の HTML（dirs の後に一度だけ付与）。
+   * 混在フォルダは thumbs に関係なく「直下を読む」導線を出す（OFF だとカードが無く読めなかった）。
    * @param {object} data
    * @param {boolean} showThumbs
    * @returns {string}
    */
   function browseTailHtml(data, showThumbs) {
     const parts = [];
+    if (data.images.length && data.dirs.length) {
+      parts.push(`
+        <button type="button" class="read-inline" data-read-path="${escapeHtml(data.path || "")}">
+          直下の画像 ${data.images.length} 枚を読む
+        </button>`);
+    }
     if (showThumbs) {
       for (const img of data.images.slice(0, 48)) {
         parts.push(`
@@ -366,16 +413,12 @@
       if (data.images.length > 48) {
         parts.push(`<p class="more-hint">他 ${data.images.length - 48} 枚</p>`);
       }
-    } else if (data.images.length && data.dirs.length) {
-      parts.push(
-        `<p class="more-hint">直下に画像 ${data.images.length} 枚（サブフォルダもあるため一覧表示）</p>`
-      );
     }
     return parts.join("");
   }
 
-  function bindImageCards() {
-    els.dirGrid.querySelectorAll(".image-card").forEach((btn) => {
+  function bindBrowseActions() {
+    els.dirGrid.querySelectorAll("[data-read-path]").forEach((btn) => {
       if (btn.dataset.bound === "1") return;
       btn.dataset.bound = "1";
       btn.addEventListener("click", () => {
@@ -436,7 +479,7 @@
     const tailReady = firstEnd >= dirs.length;
     els.dirGrid.innerHTML =
       firstHtml.join("") + (tailReady ? browseTailHtml(data, showThumbs) : "");
-    if (tailReady) bindImageCards();
+    if (tailReady) bindBrowseActions();
 
     applyBrowseScroll(pathKey);
 
@@ -456,7 +499,7 @@
       const done = offset >= dirs.length;
       if (done) chunk.push(browseTailHtml(data, showThumbs));
       els.dirGrid.insertAdjacentHTML("beforeend", chunk.join(""));
-      if (done) bindImageCards();
+      if (done) bindBrowseActions();
 
       if (!done) {
         browseChunkRaf = requestAnimationFrame(appendChunk);
@@ -479,6 +522,11 @@
   }
 
   function destroyReader() {
+    if (resumeScrollTimer) {
+      window.clearTimeout(resumeScrollTimer);
+      resumeScrollTimer = 0;
+    }
+    pageLoadQueue.clear();
     clearReaderScrollTracking();
     if (pageObserver) {
       pageObserver.disconnect();
@@ -605,8 +653,8 @@
 
   /**
    * 縦スクロールリーダー。
-   * 300 枚以下は軽量 WebP 前提で一括読み込み（スクロール待ちのラグを避ける）。
-   * それを超える場合のみ IntersectionObserver で遅延読み込みする。
+   * 表示付近だけキュー経由で読み込む（同時 PAGE_LOAD_CONCURRENCY 枚）。
+   * 全ページ一斉 src は conversionLimit を埋めるのでしない。
    */
   function openReader(data) {
     destroyReader();
@@ -624,8 +672,6 @@
       return;
     }
 
-    const BULK_LOAD_MAX = 300;
-    const bulkLoad = images.length <= BULK_LOAD_MAX;
     const relPath = data.path || "";
 
     const frag = document.createDocumentFragment();
@@ -644,23 +690,16 @@
 
     const pageEls = els.pages.querySelectorAll(".page");
 
-    // IO は遅延ロード専用。進捗は scroll 位置から一意に決める（ratio 競合で数字が戻るのを防ぐ）
-    if (!bulkLoad) {
-      pageObserver = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            loadPageSlot(entry.target.querySelector(".page-slot"));
-          }
-        },
-        { root: null, rootMargin: "200px 0px", threshold: 0.01 }
-      );
-      pageEls.forEach((el) => pageObserver.observe(el));
-    } else {
-      pageEls.forEach((el) => {
-        loadPageSlot(el.querySelector(".page-slot"));
-      });
-    }
+    pageObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          pageLoadQueue.enqueue(entry.target.querySelector(".page-slot"));
+        }
+      },
+      { root: null, rootMargin: "200px 0px", threshold: 0.01 }
+    );
+    pageEls.forEach((el) => pageObserver.observe(el));
 
     clearReaderScrollTracking();
     readerScrollHandler = () => {
@@ -677,14 +716,15 @@
     updateProgressLabel(resume, images.length);
 
     if (resume <= 0) {
-      if (!bulkLoad) {
-        loadPageSlot(pageEls[0] && pageEls[0].querySelector(".page-slot"));
-      }
+      pageLoadQueue.enqueue(
+        pageEls[0] && pageEls[0].querySelector(".page-slot"),
+        null,
+        true
+      );
       syncReaderProgressFromScroll(pageEls, images.length, relPath);
       return;
     }
 
-    // 続き位置: 近傍（一括時は既に要求済み）の settle 後に instant 移動
     const prefetchIdx = [resume - 1, resume, resume + 1].filter(
       (i) => i >= 0 && i < pageEls.length
     );
@@ -693,6 +733,7 @@
     const finishResumeScroll = () => {
       if (finished) return;
       finished = true;
+      resumeScrollTimer = 0;
       scrollReaderToIndex(resume);
       syncReaderProgressFromScroll(pageEls, images.length, relPath);
     };
@@ -701,19 +742,13 @@
       if (pending <= 0) finishResumeScroll();
     };
     prefetchIdx.forEach((i) => {
-      const slot = pageEls[i].querySelector(".page-slot");
-      if (bulkLoad && slot && slot.querySelector("img")) {
-        if (slot.classList.contains("is-loaded")) onOneSettled();
-        else {
-          const img = slot.querySelector("img");
-          img.addEventListener("load", onOneSettled, { once: true });
-          img.addEventListener("error", onOneSettled, { once: true });
-        }
-      } else {
-        loadPageSlot(slot, onOneSettled);
-      }
+      pageLoadQueue.enqueue(
+        pageEls[i].querySelector(".page-slot"),
+        onOneSettled,
+        true
+      );
     });
-    window.setTimeout(finishResumeScroll, bulkLoad ? 2000 : 1200);
+    resumeScrollTimer = window.setTimeout(finishResumeScroll, 1200);
   }
 
   async function navigate(mode, path, opts) {
@@ -747,7 +782,7 @@
       keepBrowseScrollOnNext = false;
     }
 
-    els.browseStatus.textContent = "読み込み中…";
+    setLoadingOverlay(true);
     try {
       const data = await fetchBrowse(path);
       if (seq !== syncSeq) return;
@@ -779,12 +814,17 @@
         : "作品プレビュー";
     } catch (e) {
       if (seq !== syncSeq) return;
+      if (e && (e.name === "AbortError" || e.message === "The user aborted a request.")) {
+        return;
+      }
       cancelBrowseChunkRender();
       destroyReader();
       showBrowse();
       els.dirGrid.innerHTML = "";
       els.browseStatus.textContent = `読み込みに失敗しました: ${e.message}`;
       applyBrowseScroll(nextPath);
+    } finally {
+      if (seq === syncSeq) setLoadingOverlay(false);
     }
   }
 

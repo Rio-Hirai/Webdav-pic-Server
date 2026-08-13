@@ -125,12 +125,19 @@ function initializeCacheSystem() {
 
   const activeCacheDir = initializeCacheDirectory();
   if (activeCacheDir) {
-    logger.info("=== キャッシュリセット中... ===");
-    resetCacheSync(activeCacheDir);
-    logger.info("=== キャッシュリセット完了 ===");
+    // 変換キーに設定値を含めるため起動時は全消ししない。期限切れだけ掃除する。
+    logger.info(
+      `[キャッシュ保持] ${activeCacheDir} を維持し、期限切れファイルのみ削除します`
+    );
+    cleanupCache(activeCacheDir).catch((e) => {
+      logger.warn(`[起動時キャッシュ掃除] ${e && e.message ? e.message : e}`);
+    });
 
-    // 定期クリーニングの開始（30分間隔で実行）
-    setInterval(() => cleanupCache(activeCacheDir), CLEANUP_INTERVAL_MS);
+    const cleanupTimer = setInterval(
+      () => cleanupCache(activeCacheDir),
+      CLEANUP_INTERVAL_MS
+    );
+    if (typeof cleanupTimer.unref === "function") cleanupTimer.unref();
     logger.info(`[定期クリーニング設定] ${activeCacheDir} を ${CLEANUP_INTERVAL_MS/1000}秒間隔で監視中`);
   } else {
     logger.warn("=== キャッシュ機能が無効化されました ===");

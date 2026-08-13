@@ -128,6 +128,42 @@ describe("Image Conversion (画像変換)", () => {
     // しかし、エラーハンドラロジックが存在するかは確認できる
   });
 
+  /**
+   * フィクスチャ: 同一入力は同一ハッシュ。effort だけ変えるとキーが変わる。
+   * これが無いと設定変更後もディスク上の古い WebP がヒットする。
+   */
+  test("変換キャッシュキーは mode/effort の差で変わること", () => {
+    const base = {
+      fullPath: "/a.jpg",
+      photoSize: 640,
+      quality: 10,
+      mtimeMs: 1000,
+      size: 2048,
+      imageMode: 3,
+      webpEffort: 6,
+      webpPreset: "default",
+      webpReductionEffort: 6,
+    };
+    const a = image.buildConversionCacheKey(base);
+    const b = image.buildConversionCacheKey(base);
+    expect(a).toBe(b);
+    expect(a).toHaveLength(64);
+
+    const c = image.buildConversionCacheKey({ ...base, webpEffort: 0 });
+    expect(c).not.toBe(a);
+
+    const d = image.buildConversionCacheKey({ ...base, imageMode: 1 });
+    expect(d).not.toBe(a);
+  });
+
+  test("getSharpTimeoutMs は effort に比例し 5 秒より長いこと", () => {
+    expect(image.getSharpTimeoutMs(0)).toBe(15000);
+    expect(image.getSharpTimeoutMs(6)).toBe(75000);
+    expect(image.getSharpTimeoutMs(6)).toBeGreaterThan(5000);
+    expect(image.getSharpTimeoutMs(-1)).toBe(15000);
+    expect(image.getSharpTimeoutMs(99)).toBe(75000);
+  });
+
   afterAll(() => {
     if (image.stopInFlightMonitoring) {
       image.stopInFlightMonitoring();

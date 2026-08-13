@@ -54,4 +54,13 @@ describe("Cache System (キャッシュシステム)", () => {
   test("cleanupCache関数が存在すること", () => {
     expect(typeof cache.cleanupCache).toBe("function");
   });
+
+  /**
+   * 起動時全消しをやめたので、既存ディレクトリでも readdirSync（resetCacheSync）しない。
+   */
+  test("起動時にキャッシュディレクトリを全削除しないこと", () => {
+    fs.existsSync.mockReturnValue(true);
+    cache.initializeCacheSystem();
+    expect(fs.readdirSync).not.toHaveBeenCalled();
+  });
 });

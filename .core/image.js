@@ -71,72 +71,192 @@ logger.info(
 );
 
 /**
- * 並列制限付き画像変換・レスポンス送信関数
- * in-flight重複防止と並列数制限を適用
+ * 変換結果のキャッシュキー（メモリ・ディスク・in-flight で共通）。
+ * IMAGE_MODE / 実効 effort / preset / reductionEffort を含めないと、
+ * 設定変更後も古い WebP が返る。
+ * @param {object} parts
+ * @returns {string} SHA-256 hex
  */
-async function convertAndRespondWithLimit(params) {
-  const {
-    fullPath, // 変換対象画像のフルパス
-    displayPath, // 表示用パス（ログ出力用）
-    cachePath, // キャッシュファイルパス（null=キャッシュなし）
-    quality, // WebP変換品質（10-100）
-    Photo_Size, // リサイズサイズ（null=リサイズなし）
-    res, // HTTPレスポンスオブジェクト
-    clientIP, // クライアントIP
-    originalSize, // 元画像サイズ
-  } = params; // パラメータを分解
+function buildConversionCacheKey({
+  fullPath,
+  photoSize,
+  quality,
+  mtimeMs,
+  size,
+  imageMode,
+  webpEffort,
+  webpPreset,
+  webpReductionEffort,
+}) {
+  const keyData = [
+    fullPath,
+    photoSize ?? "o",
+    quality,
+    String(mtimeMs),
+    String(size),
+    `mode:${imageMode}`,
+    `effort:${webpEffort}`,
+    `preset:${webpPreset}`,
+    `reduce:${webpReductionEffort}`,
+  ].join("|");
+  return crypto.createHash("sha256").update(keyData, "utf8").digest("hex");
+}
 
-  // キャッシュキー生成（重複変換検出用）
-  const cacheKey = `${fullPath}-${quality}-${Photo_Size}`;
+/**
+ * 現在の動的設定から変換キャッシュキーを作る。
+ * モード 1 の実効 effort は WEBP_EFFORT_FAST、それ以外は WEBP_EFFORT。
+ */
+function buildConversionCacheKeyFromSettings({
+  fullPath,
+  photoSize,
+  quality,
+  mtimeMs,
+  size,
+}) {
+  const imageMode = getImageMode();
+  const webpEffort =
+    imageMode === 1 ? getWebpEffortFast() : getWebpEffort();
+  return buildConversionCacheKey({
+    fullPath,
+    photoSize,
+    quality,
+    mtimeMs,
+    size,
+    imageMode,
+    webpEffort,
+    webpPreset: getWebpPreset(),
+    webpReductionEffort: getWebpReductionEffort(),
+  });
+}
 
-  // in-flight重複チェック
-  if (inFlightConversions.has(cacheKey)) {
-    // logger.info(`[重複変換防止] 同じ画像の変換が進行中: ${displayPath}`);
+/**
+ * Sharp 変換の上限時間（ms）。effort が高いほど伸ばす。
+ * 旧 5 秒固定は mode 3 / effort 6 で途中切断→部分 WebP の原因になっていた。
+ * @param {number} effortVal Sharp webp effort (0-6)
+ * @returns {number}
+ */
+function getSharpTimeoutMs(effortVal) {
+  const n = Number(effortVal);
+  const effort = Number.isFinite(n) ? Math.min(6, Math.max(0, n)) : 1;
+  return Math.min(120000, 15000 + effort * 10000);
+}
 
-    // 既存の変換完了を待つ
-    return new Promise((resolve) => {
-      const checkInterval = setInterval(async () => {
-        if (!inFlightConversions.has(cacheKey)) {
-          clearInterval(checkInterval);
+function isResWritable(res) {
+  if (!res) return false;
+  if (res.writableEnded || res.destroyed) return false;
+  return true;
+}
+
+/**
+ * 先行変換の完了、またはこのリクエストの切断を待つ。
+ * 切断時は interval を残さない（旧 100ms ポーリングのリーク対策）。
+ */
+function waitUntilSettledOrClosed(promise, res) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (res && typeof res.removeListener === "function") {
+        res.removeListener("close", finish);
+      }
+      resolve();
+    };
+    if (!isResWritable(res)) {
+      finish();
+      return;
+    }
+    if (res && typeof res.once === "function") {
+      res.once("close", finish);
+    }
+    Promise.resolve(promise).then(finish, finish);
+  });
+}
+
+/**
+ * in-flight 待機側: 先行変換の成果（ディスクキャッシュ）を返す。
+ * ストリームはリクエストごとに独立なので、先行の res は共有しない。
+ */
+async function serveWaiterFromCacheOrConvert(params) {
+  const { res, cachePath } = params;
+  if (!isResWritable(res)) return;
+
+  if (cachePath && fs.existsSync(cachePath)) {
+    try {
+      const stream = fs.createReadStream(cachePath);
+      if (!res.headersSent) {
+        res.setHeader("Content-Type", "image/webp");
+      }
+      await new Promise((resolve) => {
+        const done = () => resolve();
+        stream.on("end", done);
+        stream.on("error", () => {
           try {
-            // キャッシュがある場合はキャッシュから返す
-            if (cachePath && fs.existsSync(cachePath)) {
-              const stream = fs.createReadStream(cachePath);
-              res.setHeader("Content-Type", "image/webp");
-              stream.pipe(res);
-              stream.on("end", resolve);
-              stream.on("error", () => resolve());
-              return;
-            }
-            // キャッシュが無い場合は改めて変換を実行（短時間で完了する想定）
-            await conversionLimit(() => convertAndRespond(params));
-          } catch (e) {
+            if (!res.headersSent) res.writeHead(500);
+            res.end("Internal error");
+          } catch (_) {}
+          done();
+        });
+        if (typeof res.once === "function") {
+          res.once("close", () => {
             try {
-              res.writeHead(500);
-              res.end("Internal error");
+              stream.destroy();
             } catch (_) {}
-          }
-          return resolve();
+            done();
+          });
         }
-      }, 100); // 100ms間隔でチェック
-    });
+        stream.pipe(res);
+      });
+      return;
+    } catch (_) {
+      /* キャッシュ読めなければ再変換 */
+    }
   }
 
-  // in-flight管理に追加
-  inFlightConversions.set(cacheKey, { startTime: Date.now(), displayPath });
+  if (!isResWritable(res)) return;
+  await conversionLimit(() => convertAndRespond(params));
+}
+
+/**
+ * 並列制限付き画像変換。同一キーは共有 Promise で待ち、完了後にキャッシュを返す。
+ * Map からキーを消すのは変換完了時のみ（監視タイマーでは消さない）。
+ */
+async function convertAndRespondWithLimit(params) {
+  const cacheKey =
+    params.conversionCacheKey ||
+    `${params.fullPath}-${params.quality}-${params.Photo_Size}`;
+
+  const existing = inFlightConversions.get(cacheKey);
+  if (existing && existing.promise) {
+    await waitUntilSettledOrClosed(existing.promise, params.res);
+    try {
+      await serveWaiterFromCacheOrConvert(params);
+    } catch (e) {
+      try {
+        if (params.res && !params.res.headersSent) {
+          params.res.writeHead(500);
+          params.res.end("Internal error");
+        }
+      } catch (_) {}
+    }
+    return;
+  }
+
+  let settle;
+  const promise = new Promise((resolve) => {
+    settle = resolve;
+  });
+  inFlightConversions.set(cacheKey, {
+    promise,
+    startTime: Date.now(),
+    displayPath: params.displayPath,
+  });
 
   try {
-    // 並列制限を適用して変換実行
-    const result = await conversionLimit(() => convertAndRespond(params));
-
-    // in-flight管理から削除
+    return await conversionLimit(() => convertAndRespond(params));
+  } finally {
     inFlightConversions.delete(cacheKey);
-
-    return result;
-  } catch (error) {
-    // エラー時もin-flight管理から削除
-    inFlightConversions.delete(cacheKey);
-    throw error;
+    settle();
   }
 }
 
@@ -170,8 +290,18 @@ async function convertAndRespond({
   res,
   clientIP,
   originalSize,
+  conversionCacheKey: conversionCacheKeyParam,
 }) {
   const statsRecorder = createStatsRecorder(originalSize);
+  const conversionCacheKey =
+    conversionCacheKeyParam ||
+    buildConversionCacheKeyFromSettings({
+      fullPath,
+      photoSize: Photo_Size,
+      quality,
+      mtimeMs: 0,
+      size: originalSize,
+    });
   // 画像処理モードを取得（1=高速処理、2=バランス処理、3=高圧縮処理）
   const imageMode = getImageMode();
   const isFast = imageMode === 1; // 高速処理モードかどうかを判定
@@ -295,14 +425,26 @@ async function convertAndRespond({
         reductionEffort: reductionEffortVal, // WebP reduction effort設定
       });
 
-      // Sharp変換にタイムアウトを設定（5秒）
+      let wroteHeader = false; // HTTPヘッダー送信フラグ（タイムアウト判定より先に置く）
+      const sharpTimeoutMs = getSharpTimeoutMs(effortVal);
       const sharpTimeout = setTimeout(() => {
         logger.warn(
-          `[Sharp変換タイムアウト] ${displayPath} - 5秒でタイムアウト`
+          `[Sharp変換タイムアウト] ${displayPath} - ${sharpTimeoutMs}ms でタイムアウト`
         );
-        transformer.destroy();
+        try {
+          if (transformer && typeof transformer.destroy === "function") {
+            transformer.destroy();
+          }
+        } catch (_) {}
+        // 本文の一部を送ったあとに Magick を繋ぐと壊れた WebP になる
+        if (wroteHeader || (res && res.headersSent)) {
+          try {
+            if (res && !res.writableEnded) res.end();
+          } catch (_) {}
+          return resolve();
+        }
         onErrorFallback(new Error("Sharp conversion timeout"));
-      }, 5000);
+      }, sharpTimeoutMs);
 
       // メモリ使用量の監視（大量画像処理時の診断用）- 初回のみ詳細ログ
       const memUsage = process.memoryUsage();
@@ -338,7 +480,6 @@ async function convertAndRespond({
       const pass = new PassThrough(); // PassThroughストリーム
       transformer.pipe(pass); // Sharpの出力をPassThroughにパイプ
 
-      let wroteHeader = false; // HTTPヘッダー送信フラグ
       let responseSize = 0; // レスポンスデータサイズ（バイト）
 
       /**
@@ -706,34 +847,15 @@ async function convertAndRespond({
           // メモリキャッシュに保存（ファイルキャッシュの有無に関係なく実行）
           try {
             const folderPath = path.dirname(fullPath);
-            // キャッシュキーを生成（webdav.jsと同じロジック）
-            const keyData =
-              fullPath +
-              "|" +
-              (Photo_Size ?? "o") +
-              "|" +
-              quality +
-              "|" +
-              String((await fs.promises.stat(fullPath).catch(() => ({ mtimeMs: 0, size: 0 }))).mtimeMs) +
-              "|" +
-              String(originalSize);
-            const cacheKey = crypto.createHash("sha256").update(keyData, "utf8").digest("hex");
-
-            // メモリキャッシュ用データを取得
             let cacheData = null;
             if (cachePath && fs.existsSync(cachePath)) {
-              // ファイルキャッシュが存在する場合はそこから読み込む
               cacheData = await fs.promises.readFile(cachePath).catch(() => null);
             } else if (memoryCacheBuffer.length > 0 && memoryCacheBufferSize > 0) {
-              // ファイルキャッシュがない場合は、バッファに蓄積したデータを使用
               cacheData = Buffer.concat(memoryCacheBuffer, memoryCacheBufferSize);
             }
 
             if (cacheData) {
-              memoryCache.set(folderPath, cacheKey, cacheData);
-              // logger.info(
-              //   `[メモリキャッシュ保存] ${path.basename(fullPath)} - サイズ: ${cacheData.length.toLocaleString()} bytes`
-              // );
+              memoryCache.set(folderPath, conversionCacheKey, cacheData);
             }
           } catch (memCacheErr) {
             // メモリキャッシュ保存エラーは無視（ログのみ）
@@ -798,26 +920,9 @@ async function convertAndRespond({
           // メモリキャッシュに保存（ファイルキャッシュなしでも実行）
           try {
             const folderPath = path.dirname(fullPath);
-            // キャッシュキーを生成（webdav.jsと同じロジック）
-            const keyData =
-              fullPath +
-              "|" +
-              (Photo_Size ?? "o") +
-              "|" +
-              quality +
-              "|" +
-              String((await fs.promises.stat(fullPath).catch(() => ({ mtimeMs: 0, size: 0 }))).mtimeMs) +
-              "|" +
-              String(originalSize);
-            const cacheKey = crypto.createHash("sha256").update(keyData, "utf8").digest("hex");
-
-            // バッファに蓄積したデータを使用
             if (memoryCacheBufferNoCache.length > 0 && memoryCacheBufferSizeNoCache > 0) {
               const cacheData = Buffer.concat(memoryCacheBufferNoCache, memoryCacheBufferSizeNoCache);
-              memoryCache.set(folderPath, cacheKey, cacheData);
-              // logger.info(
-              //   `[メモリキャッシュ保存] ${path.basename(fullPath)} - サイズ: ${cacheData.length.toLocaleString()} bytes`
-              // );
+              memoryCache.set(folderPath, conversionCacheKey, cacheData);
             }
           } catch (memCacheErr) {
             // メモリキャッシュ保存エラーは無視（ログのみ）
@@ -1264,24 +1369,22 @@ async function convertHeicWithImageMagick({
 let inFlightMonitorInterval = null;
 
 /**
- * in-flight状況の監視とクリーンアップ
- * 長時間残っている変換処理を検出・クリーンアップ
+ * in-flight の滞留をログするだけ。キー削除は変換完了の finally に任せる。
+ * 旧実装は 30 秒で Map から消しており、待機側が二重変換を始めていた。
  */
 function startInFlightMonitoring() {
   inFlightMonitorInterval = setInterval(() => {
     const now = Date.now();
-    const timeout = 30000; // 30秒でタイムアウト
+    const staleMs = 30000;
 
-    for (const [cacheKey, info] of inFlightConversions.entries()) {
-      if (now - info.startTime > timeout) {
+    for (const [, info] of inFlightConversions.entries()) {
+      if (now - info.startTime > staleMs) {
         logger.warn(
-          `[in-flightタイムアウト] 長時間残っている変換をクリーンアップ: ${info.displayPath}`
+          `[in-flight滞留] 変換が ${staleMs}ms を超えています: ${info.displayPath}`
         );
-        inFlightConversions.delete(cacheKey);
       }
     }
 
-    // 定期的にin-flight状況をログ出力
     if (inFlightConversions.size > 0) {
       logger.info(
         `[in-flight状況] 進行中の変換: ${
@@ -1289,7 +1392,10 @@ function startInFlightMonitoring() {
         }/${getMaxConcurrency()}`
       );
     }
-  }, 10000); // 10秒間隔でチェック
+  }, 10000);
+  if (inFlightMonitorInterval && typeof inFlightMonitorInterval.unref === "function") {
+    inFlightMonitorInterval.unref();
+  }
 }
 
 function stopInFlightMonitoring() {
@@ -1338,4 +1444,7 @@ module.exports = {
   convertHeicWithImageMagick,
   reinitializeConcurrency,
   stopInFlightMonitoring,
+  buildConversionCacheKey,
+  buildConversionCacheKeyFromSettings,
+  getSharpTimeoutMs,
 };

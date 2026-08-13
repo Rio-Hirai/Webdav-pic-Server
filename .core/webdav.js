@@ -37,7 +37,7 @@ const {
 } = require("./config"); // 設定管理モジュール
 
 // 画像変換モジュール
-const { convertAndRespond, convertAndRespondWithLimit } = require("./image"); // 画像変換モジュール
+const { convertAndRespond, convertAndRespondWithLimit, buildConversionCacheKeyFromSettings } = require("./image"); // 画像変換モジュール
 const {
   recordImageTransfer,
   recordTextCompression,
@@ -187,9 +187,10 @@ function startWebDAV(activeCacheDir) {
     ".heif", // HEIF画像
   ];
 
-  // キャッシュTTL設定
-  const DIR_TTL = 60 * 60 * 1000; // 1時間 - ディレクトリリストキャッシュの有効期限
-  const STAT_TTL = 60 * 60 * 1000; // 1時間 - ファイル統計情報キャッシュの有効期限
+  // 一覧・stat の TTL。取得のたびに延命しない（updateAgeOnGet: false）。
+  // 1 時間 + 延命だと差し替え画像の mtime が残り、古い WebP を出し続けていた。
+  const DIR_TTL = 60 * 1000;
+  const STAT_TTL = 60 * 1000;
 
   /**
    * LRUキャッシュインスタンスの作成
@@ -203,14 +204,14 @@ function startWebDAV(activeCacheDir) {
    */
   const dirCache = new LRUCache({
     max: 10000, // 最大10,000エントリ（ディレクトリリスト）- 大量画像フォルダでのメモリ不足を防ぐため削減
-    ttl: DIR_TTL, // TTL: 1時間
-    updateAgeOnGet: true, // 取得時にageを更新
+    ttl: DIR_TTL,
+    updateAgeOnGet: false,
   });
 
   const statCache = new LRUCache({
     max: 50000, // 最大50,000エントリ（ファイル統計情報）- 大量画像フォルダでのメモリ不足を防ぐため大幅削減
-    ttl: STAT_TTL, // TTL: 1時間
-    updateAgeOnGet: true, // 取得時にageを更新
+    ttl: STAT_TTL,
+    updateAgeOnGet: false,
   });
 
   // スタック処理システムでは並列処理制限は不要（順次処理のため）
@@ -1100,6 +1101,23 @@ function startWebDAV(activeCacheDir) {
             return res.end("Access denied"); // アクセスが拒否された場合はAccess deniedを送信
           }
 
+          // 書き込み系は一覧・stat キャッシュを親ごと捨てる（TTL 待ちにしない）
+          if (
+            req.method === "PUT" ||
+            req.method === "DELETE" ||
+            req.method === "MKCOL" ||
+            req.method === "MOVE" ||
+            req.method === "COPY"
+          ) {
+            try {
+              dirCache.delete(fullPath);
+              statCache.delete(fullPath);
+              const parentPath = path.dirname(fullPath);
+              dirCache.delete(parentPath);
+              statCache.delete(parentPath);
+            } catch (_) {}
+          }
+
           // PROPFINDリクエストの詳細ログ出力
           if (req.method === "PROPFIND") {
             let depth = req.headers["depth"]; // depthヘッダーを取得
@@ -1243,27 +1261,16 @@ function startWebDAV(activeCacheDir) {
                 : getDefaultQuality(); // デフォルト品質を取得して品質パラメータを設定
 
               /**
-               * キャッシュキーの生成（メモリキャッシュとファイルキャッシュの両方で使用）
-               * ファイルパス、リサイズサイズ、品質、変更時間、ファイルサイズを含めて
-               * ファイルの変更を検知し、適切なキャッシュ管理を実現
-               * SHA-256ハッシュを使用して固定長のキーを生成（Windowsパス長制限対策）
+               * キャッシュキー（メモリ・ファイル共通）。
+               * 変換設定を含めないと画質変更後も古い WebP が返る。
                */
-              const keyData =
-                fullPath +
-                "|" +
-                (getPhotoSize() ?? "o") + // 写真サイズを取得
-                "|" +
-                quality + // 品質を取得
-                "|" +
-                String(st.mtimeMs) + // ファイルの変更時間を取得
-                "|" +
-                String(st.size); // ファイルサイズを取得
-
-              // SHA-256ハッシュを使用して64文字の固定長キーを生成
-              const key = crypto
-                .createHash("sha256")
-                .update(keyData, "utf8")
-                .digest("hex");
+              const key = buildConversionCacheKeyFromSettings({
+                fullPath,
+                photoSize: getPhotoSize(),
+                quality,
+                mtimeMs: st.mtimeMs,
+                size: st.size,
+              });
               const cachePath =
                 shouldCache && activeCacheDir // ファイルキャッシュが必要で、キャッシュディレクトリが存在する場合のみ
                   ? path.join(activeCacheDir, key + ".webp") // キャッシュパスを設定
@@ -1383,22 +1390,14 @@ function startWebDAV(activeCacheDir) {
                 };
 
                 // キャッシュキー生成関数
-                const getCacheKeyForPreload = (imageFullPath, imageSt) => {
-                  const keyData =
-                    imageFullPath +
-                    "|" +
-                    (getPhotoSize() ?? "o") +
-                    "|" +
-                    getDefaultQuality() +
-                    "|" +
-                    String(imageSt.mtimeMs) +
-                    "|" +
-                    String(imageSt.size);
-                  return crypto
-                    .createHash("sha256")
-                    .update(keyData, "utf8")
-                    .digest("hex");
-                };
+                const getCacheKeyForPreload = (imageFullPath, imageSt) =>
+                  buildConversionCacheKeyFromSettings({
+                    fullPath: imageFullPath,
+                    photoSize: getPhotoSize(),
+                    quality: getDefaultQuality(),
+                    mtimeMs: imageSt.mtimeMs,
+                    size: imageSt.size,
+                  });
 
                 // 事前変換をトリガー（非同期で実行、エラーは無視）
                 preloadFolderImages(
@@ -1550,6 +1549,7 @@ function startWebDAV(activeCacheDir) {
                   res, // レスポンス
                   clientIP, // クライアントIP
                   originalSize: st.size,
+                  conversionCacheKey: key,
                 }); // 画像変換を実行
               } catch (e) {
                 logger.warn("[convert error]", e);

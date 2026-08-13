@@ -57,6 +57,21 @@ function normalizeETag(etag) {
   return String(etag || "").replace(/^W\//, "");
 }
 
+/**
+ * リクエストパスを decodeURIComponent する。
+ * 壊れた % 列は URIError になるため、例外にせず null を返す。
+ * 呼び出し元は null のとき 400 を返す（async ハンドラの未処理 rejection 防止）。
+ * @param {string} urlPath
+ * @returns {string|null}
+ */
+function decodeUrlPath(urlPath) {
+  try {
+    return decodeURIComponent(String(urlPath || ""));
+  } catch {
+    return null;
+  }
+}
+
 function isNotModified(req, headers) {
   const etag = headers.ETag || headers.Etag;
   const ifNoneMatch = req.headers["if-none-match"];
@@ -644,8 +659,11 @@ function startWebDAV(activeCacheDir) {
             "unknown";
 
           const urlPath = req.url.split("?")[0]; // クエリパラメータを削除
-          // v20 と同様に decodeURIComponent を使って表示用パスを作成
-          const displayPath = decodeURIComponent(urlPath); // URLデコード
+          const displayPath = decodeUrlPath(urlPath);
+          if (displayPath === null) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            return res.end("Bad request");
+          }
           const ext = path.extname(displayPath).toLowerCase(); // 拡張子を小文字化
           let fullPath; // フルパス
 
@@ -1860,5 +1878,6 @@ module.exports = {
     isNotModified,
     parseRange,
     handleConditionalAndRange,
+    decodeUrlPath,
   },
 };

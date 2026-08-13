@@ -114,4 +114,19 @@ describe("WebDAV Server (WebDAVサーバー)", () => {
       invalid: true,
     });
   });
+
+  /**
+   * フィクスチャ: 通常パスと日本語 % エンコードはデコード成功。
+   * 壊れた % 列は URIError になるため null（呼び出し元は 400）。
+   */
+  test("decodeUrlPath は正常パスをデコードし壊れた百分率エンコードは null を返すこと", () => {
+    expect(webdav.__private.decodeUrlPath("/foo/bar.jpg")).toBe("/foo/bar.jpg");
+    expect(webdav.__private.decodeUrlPath("/")).toBe("/");
+    expect(webdav.__private.decodeUrlPath("/%E6%9B%B8%E7%B1%8D/a.jpg")).toBe(
+      "/書籍/a.jpg"
+    );
+    expect(webdav.__private.decodeUrlPath("/%ZZ")).toBeNull();
+    expect(webdav.__private.decodeUrlPath("/%E0%A4%A")).toBeNull();
+    expect(webdav.__private.decodeUrlPath("")).toBe("");
+  });
 });

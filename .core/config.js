@@ -110,9 +110,11 @@ function validateConfigValue(key, value, defaultValue) {
         }
         break;
       case "SHARP_MEMORY_LIMIT":
-        if (numValue < 16 || numValue > 4096) {
+        // 上限は設定 UI スライダー・sysinfo 推奨値と同じ 8192MB。
+        // 以前は 4096 だったため UI で 8192 を選ぶと getter デフォルト（256）へ落ちていた。
+        if (numValue < 16 || numValue > 8192) {
           logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (メモリ制限は16-4096MBの範囲)`
+            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (メモリ制限は16-8192MBの範囲)`
           );
           return defaultValue;
         }

@@ -86,7 +86,7 @@ const webdavServer = require("./.core/webdav");
 const { startWebDAV } = webdavServer;
 
 // ========= グローバルエラーハンドラ（安定性向上） =========
-// 未処理例外でプロセスが落ちないように捕捉してログを出す
+// unhandledRejection はログして継続。uncaughtException は状態不定のため終了する。
 process.on('unhandledRejection', (reason, promise) => {
   try {
     logger.error('[unhandledRejection]', reason && reason.stack ? reason.stack : reason);
@@ -101,7 +101,9 @@ process.on('uncaughtException', (err) => {
   } catch (_) {
     console.error('[uncaughtException]', err);
   }
-  // 継続実行（プロセスは落とさない）
+  // 未捕捉例外のあとプロセス状態は保証されない。継続すると変換・キャッシュが黙って壊れうる。
+  // 再起動は PM2 等のプロセス管理に任せる。
+  process.exit(1);
 });
 
 process.on('warning', (warning) => {

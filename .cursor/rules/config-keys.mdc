@@ -35,7 +35,7 @@ alwaysApply: false
 | キー | 範囲 | 備考 |
 |------|------|------|
 | `MAX_CONCURRENCY` | 1–32 | limiter と Sharp concurrency |
-| `SHARP_MEMORY_LIMIT` | 16–4096 MB | 4096MB 超は無効扱いになり getter のデフォルトへ落ちる |
+| `SHARP_MEMORY_LIMIT` | 16–8192 MB | 設定 UI・sysinfo の上限と一致。範囲外は getter デフォルト（256） |
 | `SHARP_PIXEL_LIMIT` | 1M–1000M | |
 | `CACHE_TTL_MS` | — | ファイルキャッシュ TTL |
 | `CACHE_MIN_SIZE` | — | キャッシュ対象最小バイト |

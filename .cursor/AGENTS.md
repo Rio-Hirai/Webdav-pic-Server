@@ -34,7 +34,7 @@ Node.js 単一プロセスの WebDAV 画像変換サーバー。Sharp 主体、H
 ## レビュー由来の既知リスク
 
 - `/setting/save` は設定を書き換える管理 API。認証、バインドアドレス、CSRF 耐性を変更時に確認する
-- `SHARP_MEMORY_LIMIT` は現在の検証範囲が 16–4096MB。これを超える設定例は実効値がデフォルトへ落ちる
+- `SHARP_MEMORY_LIMIT` の検証範囲は 16–8192MB（設定 UI・sysinfo の推奨上限と一致）。範囲外は getter デフォルトへ落ちる
 - `MAGICK_PATH` は UI から編集できるため、実行時参照が固定定数になっていないか確認する
 - Jest で open handle が出る場合は `.core/cache.js` などの定期タイマーを優先して確認する
 

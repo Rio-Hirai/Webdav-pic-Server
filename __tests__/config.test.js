@@ -59,4 +59,26 @@ describe("Config Validation (設定検証)", () => {
     process.env.COMPRESSION_THRESHOLD = "1.5"; // > 1.0
     expect(getDynamicConfig("COMPRESSION_THRESHOLD", 0.1)).toBe(0.1); // フォールバック
   });
+
+  /**
+   * フィクスチャ: UI スライダー max=8192 / sysinfo 推奨上限=8192。
+   * 8192 は有効。8193 と 15 は範囲外なのでデフォルト 256。
+   */
+  test("SHARP_MEMORY_LIMIT は 16-8192 を受け付け範囲外はデフォルトへ戻すこと", () => {
+    process.env.SHARP_MEMORY_LIMIT = "8192";
+    expect(getDynamicConfig("SHARP_MEMORY_LIMIT", 256)).toBe(8192);
+
+    process.env.SHARP_MEMORY_LIMIT = "4096";
+    expect(getDynamicConfig("SHARP_MEMORY_LIMIT", 256)).toBe(4096);
+
+    process.env.SHARP_MEMORY_LIMIT = "16";
+    expect(getDynamicConfig("SHARP_MEMORY_LIMIT", 256)).toBe(16);
+
+    process.env.SHARP_MEMORY_LIMIT = "8193";
+    expect(getDynamicConfig("SHARP_MEMORY_LIMIT", 256)).toBe(256);
+    expect(config.logger.warn).toHaveBeenCalled();
+
+    process.env.SHARP_MEMORY_LIMIT = "15";
+    expect(getDynamicConfig("SHARP_MEMORY_LIMIT", 256)).toBe(256);
+  });
 });

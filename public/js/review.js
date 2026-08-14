@@ -7,6 +7,9 @@
  * - 読み込み中は全画面オーバーレイ。空フォルダ / 失敗は #browseStatus
  * - リーダー画像は同時 6 枚まで（全ページ一斉 src はしない）
  * - 表紙 img は ?w=240（本文 PHOTO_SIZE より小さい変換）
+ * - 画像カードは data-read-index で該当ページを開く（保存進捗より優先）
+ * - 5000 枚超は打ち切り表示。j/k・矢印・Space でページ移動
+ * - 枚数が多いときだけウィンドウ仮想化（スペーサー。典型 200 枚でも範囲外は DOM に載せない）
  * - WebDAV クライアント向け挙動には触れない（別プレフィックスの閲覧専用）
  */
 
@@ -38,6 +41,7 @@
     readerProgress: document.getElementById("readerProgress"),
     pages: document.getElementById("pages"),
     readerEnd: document.getElementById("readerEnd"),
+    readerTruncate: document.getElementById("readerTruncate"),
     btnCloseReader: document.getElementById("btnCloseReader"),
     topbar: document.getElementById("topbar"),
   };
@@ -72,10 +76,23 @@
   const BROWSE_CHUNK_STEP = 80;
   /** リーダーが同時に変換 GET を投げる上限。MAX_CONCURRENCY より小さくする。 */
   const PAGE_LOAD_CONCURRENCY = 6;
+  /** これ以下は全 figure を載せる（仮想化の scrollY ジャンプを避ける） */
+  const READER_VIRT_THRESHOLD = 80;
+  /** 仮想化時、現在ページ前後に残す枚数 */
+  const READER_WINDOW_RADIUS = 16;
+  const RQ = typeof ReviewLoadQueue !== "undefined" ? ReviewLoadQueue : {};
   /** @type {AbortController | null} */
   let browseAbort = null;
   /** @type {number} */
   let resumeScrollTimer = 0;
+  /** @type {unknown[]} */
+  let readerImages = [];
+  let readerRelPath = "";
+  /** @type {number[]} */
+  let pageHeights = [];
+  let winStart = 0;
+  let winEnd = 0;
+  let useReaderWindow = false;
   const pageLoadQueue = (
     typeof ReviewLoadQueue !== "undefined" && ReviewLoadQueue.createPageLoadQueue
       ? ReviewLoadQueue.createPageLoadQueue
@@ -180,27 +197,23 @@
   }
 
   function parseHash() {
-    const raw = location.hash.replace(/^#/, "");
-    if (!raw) return { mode: "browse", path: "" };
-    const params = new URLSearchParams(raw);
-    return {
-      mode: params.get("mode") === "read" ? "read" : "browse",
-      path: params.get("path") || "",
-    };
+    if (RQ.parseReviewHash) return RQ.parseReviewHash(location.hash);
+    return { mode: "browse", path: "", pageIndex: null };
   }
 
   /**
    * ハッシュを更新する。
    * @param {"browse"|"read"} mode
    * @param {string} path
-   * @param {{ replace?: boolean }} [opts] replace=true なら履歴を積まず上書き（葉→リーダー自動遷移用）
+   * @param {{ replace?: boolean, pageIndex?: number }} [opts] replace=true なら履歴を積まず上書き（葉→リーダー自動遷移用）。
+   *   pageIndex は画像カードからの明示ページ（0 も進捗より優先）。
    */
   function setHash(mode, path, opts) {
-    const params = new URLSearchParams();
-    if (path) params.set("path", path);
-    if (mode === "read") params.set("mode", "read");
-    const next = params.toString();
-    const hash = next ? "#" + next : "";
+    const pageIndex =
+      opts && typeof opts.pageIndex === "number" ? opts.pageIndex : undefined;
+    const hash = RQ.buildReviewHash
+      ? RQ.buildReviewHash(mode, path || "", pageIndex)
+      : "";
     const url = location.pathname + location.search + hash;
     if (location.hash === hash && !opts?.replace) return;
     if (opts && opts.replace) {
@@ -401,6 +414,10 @@
    */
   function browseTailHtml(data, showThumbs) {
     const parts = [];
+    const notice = RQ.truncationNotice ? RQ.truncationNotice(data) : "";
+    if (notice) {
+      parts.push(`<p class="more-hint">${escapeHtml(notice)}</p>`);
+    }
     if (data.images.length && data.dirs.length) {
       parts.push(`
         <button type="button" class="read-inline" data-read-path="${escapeHtml(data.path || "")}">
@@ -408,15 +425,15 @@
         </button>`);
     }
     if (showThumbs) {
-      for (const img of data.images.slice(0, 48)) {
+      data.images.slice(0, 48).forEach((img, i) => {
         parts.push(`
-          <button type="button" class="card image-card" data-read-path="${escapeHtml(data.path || "")}">
+          <button type="button" class="card image-card" data-read-path="${escapeHtml(data.path || "")}" data-read-index="${i}">
             <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withCoverSize(img.url))}" alt="${escapeHtml(img.name)}" />
             <div class="card-body">
               <div class="card-title">${escapeHtml(img.name)}</div>
             </div>
           </button>`);
-      }
+      });
       if (data.images.length > 48) {
         parts.push(`<p class="more-hint">他 ${data.images.length - 48} 枚</p>`);
       }
@@ -429,7 +446,14 @@
       if (btn.dataset.bound === "1") return;
       btn.dataset.bound = "1";
       btn.addEventListener("click", () => {
-        navigate("read", btn.getAttribute("data-read-path") || "");
+        const path = btn.getAttribute("data-read-path") || "";
+        const raw = btn.getAttribute("data-read-index");
+        const opts = {};
+        if (raw != null && raw !== "") {
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= 0) opts.pageIndex = n;
+        }
+        navigate("read", path, opts);
       });
     });
   }
@@ -541,6 +565,16 @@
     }
     els.pages.innerHTML = "";
     els.readerEnd.hidden = true;
+    if (els.readerTruncate) {
+      els.readerTruncate.hidden = true;
+      els.readerTruncate.textContent = "";
+    }
+    readerImages = [];
+    readerRelPath = "";
+    pageHeights = [];
+    winStart = 0;
+    winEnd = 0;
+    useReaderWindow = false;
   }
 
   function saveProgress(relPath, index) {
@@ -562,6 +596,13 @@
 
   function updateProgressLabel(index, total) {
     els.readerProgress.textContent = `${index + 1} / ${total}`;
+  }
+
+  function applyTruncationBanner(data) {
+    const msg = RQ.truncationNotice ? RQ.truncationNotice(data) : "";
+    if (!els.readerTruncate) return;
+    els.readerTruncate.hidden = !msg;
+    els.readerTruncate.textContent = msg;
   }
 
   /**
@@ -586,6 +627,12 @@
     im.decoding = "async";
     const settle = () => {
       slot.classList.add("is-loaded");
+      const figure = slot.closest(".page");
+      if (figure) {
+        const i = Number(figure.dataset.index);
+        const h = figure.offsetHeight;
+        if (Number.isFinite(i) && h > 0) pageHeights[i] = h;
+      }
       if (onSettled) onSettled();
     };
     im.addEventListener("load", settle, { once: true });
@@ -604,11 +651,143 @@
     slot.appendChild(im);
   }
 
+  function readerPageGap() {
+    if (!els.pages) return 8;
+    const raw =
+      getComputedStyle(els.pages).rowGap || getComputedStyle(els.pages).gap;
+    const n = parseFloat(raw);
+    return Number.isFinite(n) ? n : 8;
+  }
+
+  /** CSS aspect-ratio 2/3 と同じ未ロード高さ（gap は含めない） */
+  function estimatedPageHeight() {
+    const w =
+      (els.pages && els.pages.clientWidth) ||
+      Math.min(window.innerWidth || 400, 920);
+    return Math.round(w * 1.5);
+  }
+
+  function spacerPixelHeight(from, toExclusive) {
+    const count = Math.max(0, toExclusive - from);
+    if (count === 0) return 0;
+    const sum = RQ.sumHeights
+      ? RQ.sumHeights(pageHeights, from, toExclusive, estimatedPageHeight())
+      : count * estimatedPageHeight();
+    return sum + Math.max(0, count - 1) * readerPageGap();
+  }
+
+  function createPageFigure(img, index) {
+    const figure = document.createElement("figure");
+    figure.className = "page";
+    figure.dataset.index = String(index);
+    figure.innerHTML = `
+        <div class="page-slot" data-src="${escapeHtml(img.url)}">
+          <span class="page-num">${index + 1}</span>
+        </div>`;
+    return figure;
+  }
+
+  function captureVisiblePageHeights() {
+    els.pages.querySelectorAll(".page").forEach((el) => {
+      const i = Number(el.dataset.index);
+      const h = el.offsetHeight;
+      if (Number.isFinite(i) && h > 0) pageHeights[i] = h;
+    });
+  }
+
+  function ensurePageObserver() {
+    if (pageObserver) return;
+    pageObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          pageLoadQueue.enqueue(entry.target.querySelector(".page-slot"));
+        }
+      },
+      { root: null, rootMargin: "200px 0px", threshold: 0.01 }
+    );
+  }
+
+  /**
+   * 仮想化ウィンドウを描き直す。範囲が同じなら DOM を触らない（scrollY ジャンプ防止）。
+   * @param {number} center
+   * @param {{ force?: boolean, preserveScroll?: boolean }} [opts]
+   */
+  function rebuildReaderWindow(center, opts) {
+    const total = readerImages.length;
+    if (!total) return;
+    if (!useReaderWindow) {
+      if (!opts || !opts.force) return;
+      if (pageObserver) pageObserver.disconnect();
+      els.pages.innerHTML = "";
+      const frag = document.createDocumentFragment();
+      readerImages.forEach((img, i) => {
+        frag.appendChild(createPageFigure(img, i));
+      });
+      els.pages.appendChild(frag);
+      winStart = 0;
+      winEnd = total;
+      ensurePageObserver();
+      els.pages.querySelectorAll(".page").forEach((el) => pageObserver.observe(el));
+      return;
+    }
+
+    const range = RQ.readerWindowRange
+      ? RQ.readerWindowRange(center, total, READER_WINDOW_RADIUS)
+      : { start: 0, end: total };
+    if (
+      (!opts || !opts.force) &&
+      range.start === winStart &&
+      range.end === winEnd &&
+      els.pages.querySelector(".page")
+    ) {
+      return;
+    }
+
+    const scrollY = window.scrollY;
+    captureVisiblePageHeights();
+    if (pageObserver) pageObserver.disconnect();
+
+    const topH = spacerPixelHeight(0, range.start);
+    const botH = spacerPixelHeight(range.end, total);
+    els.pages.innerHTML = "";
+    if (topH > 0) {
+      const topSp = document.createElement("div");
+      topSp.className = "page-spacer";
+      topSp.dataset.pos = "top";
+      topSp.style.height = `${topH}px`;
+      els.pages.appendChild(topSp);
+    }
+    for (let i = range.start; i < range.end; i += 1) {
+      els.pages.appendChild(createPageFigure(readerImages[i], i));
+    }
+    if (botH > 0) {
+      const botSp = document.createElement("div");
+      botSp.className = "page-spacer";
+      botSp.dataset.pos = "bottom";
+      botSp.style.height = `${botH}px`;
+      els.pages.appendChild(botSp);
+    }
+    winStart = range.start;
+    winEnd = range.end;
+    ensurePageObserver();
+    els.pages.querySelectorAll(".page").forEach((el) => pageObserver.observe(el));
+    if (opts && opts.preserveScroll) {
+      window.scrollTo({ top: scrollY, left: 0, behavior: "auto" });
+    }
+  }
+
   /**
    * リーダー内のページ位置へ移動（smooth 禁止・スティッキーバー分を差し引く）。
    * @param {number} index
    */
   function scrollReaderToIndex(index) {
+    if (
+      useReaderWindow &&
+      !els.pages.querySelector(`.page[data-index="${index}"]`)
+    ) {
+      rebuildReaderWindow(index, { force: true });
+    }
     const target = els.pages.querySelector(`.page[data-index="${index}"]`);
     if (!target) {
       window.scrollTo({ top: 0, left: 0, behavior: "auto" });
@@ -620,26 +799,47 @@
     window.scrollTo({ top: Math.max(0, top), left: 0, behavior: "auto" });
   }
 
+  function goToReaderIndex(index) {
+    const total = readerImages.length;
+    if (!total) return;
+    const next = Math.min(total - 1, Math.max(0, index | 0));
+    lastVisibleIndex = next;
+    rebuildReaderWindow(next, { preserveScroll: false });
+    scrollReaderToIndex(next);
+    updateProgressLabel(next, total);
+    saveProgress(readerRelPath, next);
+  }
+
   /**
    * 進捗表示用: スティッキーバー直下に「載っている」最後のページを現在ページとする。
    * IntersectionObserver の ratio 競合だと、スクロール中に 1〜2 戻ることがあるため使わない。
-   * @param {NodeListOf<Element>|HTMLElement[]} pageEls
-   * @param {number} total
-   * @param {string} relPath
+   * 仮想化時は data-index（DOM 順ではない）を現在ページにする。
    */
-  function syncReaderProgressFromScroll(pageEls, total, relPath) {
-    if (!pageEls || !pageEls.length) return;
+  function syncReaderProgressFromScroll() {
+    const pageEls = els.pages.querySelectorAll(".page");
+    if (!pageEls.length) return;
+    const total = readerImages.length;
+    const relPath = readerRelPath;
     const anchorY = ((els.readerBar && els.readerBar.offsetHeight) || 0) + 4;
-    let currentIdx = 0;
+    let currentIdx = Number(pageEls[0].dataset.index) || 0;
     for (let i = 0; i < pageEls.length; i++) {
       const top = pageEls[i].getBoundingClientRect().top;
-      if (top <= anchorY) currentIdx = i;
+      if (top <= anchorY) currentIdx = Number(pageEls[i].dataset.index);
       else break;
     }
-    if (currentIdx === lastVisibleIndex) return;
-    lastVisibleIndex = currentIdx;
-    updateProgressLabel(currentIdx, total);
-    saveProgress(relPath, currentIdx);
+    if (currentIdx !== lastVisibleIndex) {
+      lastVisibleIndex = currentIdx;
+      updateProgressLabel(currentIdx, total);
+      saveProgress(relPath, currentIdx);
+    }
+    if (!useReaderWindow) return;
+    const margin = Math.max(4, Math.floor(READER_WINDOW_RADIUS / 4));
+    if (
+      lastVisibleIndex <= winStart + margin ||
+      lastVisibleIndex >= winEnd - 1 - margin
+    ) {
+      rebuildReaderWindow(lastVisibleIndex, { preserveScroll: true });
+    }
   }
 
   /** @type {number} */
@@ -658,18 +858,36 @@
     }
   }
 
+  function enqueuePrefetchAround(index) {
+    const total = readerImages.length;
+    const idxs = [index - 1, index, index + 1].filter(
+      (i) => i >= 0 && i < total
+    );
+    idxs.forEach((i) => {
+      const slot = els.pages.querySelector(
+        `.page[data-index="${i}"] .page-slot`
+      );
+      if (slot) pageLoadQueue.enqueue(slot, null, true);
+    });
+    return idxs;
+  }
+
   /**
    * 縦スクロールリーダー。
    * 表示付近だけキュー経由で読み込む（同時 PAGE_LOAD_CONCURRENCY 枚）。
    * 全ページ一斉 src は conversionLimit を埋めるのでしない。
+   * pageIndex が number なら保存進捗より優先（画像カードからの該当ページ）。
+   * @param {object} data
+   * @param {number|null} [pageIndex]
    */
-  function openReader(data) {
+  function openReader(data, pageIndex) {
     destroyReader();
     showReader();
     const images = data.images || [];
     const title = data.name || data.path || "作品";
     els.readerTitle.textContent = title;
     document.title = `${title} — 作品プレビュー`;
+    applyTruncationBanner(data);
 
     // 一覧のスクロール位置を引きずった「勝手な移動」を防ぐ（instant）
     window.scrollTo({ top: 0, left: 0, behavior: "auto" });
@@ -679,61 +897,43 @@
       return;
     }
 
-    const relPath = data.path || "";
-
-    const frag = document.createDocumentFragment();
-    images.forEach((img, i) => {
-      const figure = document.createElement("figure");
-      figure.className = "page";
-      figure.dataset.index = String(i);
-      figure.innerHTML = `
-        <div class="page-slot" data-src="${escapeHtml(img.url)}">
-          <span class="page-num">${i + 1}</span>
-        </div>`;
-      frag.appendChild(figure);
-    });
-    els.pages.appendChild(frag);
+    readerImages = images;
+    readerRelPath = data.path || "";
+    pageHeights = [];
+    useReaderWindow = images.length > READER_VIRT_THRESHOLD;
     els.readerEnd.hidden = false;
 
-    const pageEls = els.pages.querySelectorAll(".page");
+    let start;
+    if (typeof pageIndex === "number" && Number.isFinite(pageIndex)) {
+      start = pageIndex;
+    } else {
+      start = loadProgress(readerRelPath);
+    }
+    start = Math.min(Math.max(0, start), images.length - 1);
+    lastVisibleIndex = start;
+    updateProgressLabel(start, images.length);
 
-    pageObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          pageLoadQueue.enqueue(entry.target.querySelector(".page-slot"));
-        }
-      },
-      { root: null, rootMargin: "200px 0px", threshold: 0.01 }
-    );
-    pageEls.forEach((el) => pageObserver.observe(el));
+    rebuildReaderWindow(start, { force: true });
 
     clearReaderScrollTracking();
     readerScrollHandler = () => {
       if (readerScrollRaf) return;
       readerScrollRaf = requestAnimationFrame(() => {
         readerScrollRaf = 0;
-        syncReaderProgressFromScroll(pageEls, images.length, relPath);
+        syncReaderProgressFromScroll();
       });
     };
     window.addEventListener("scroll", readerScrollHandler, { passive: true });
 
-    const resume = Math.min(loadProgress(relPath), images.length - 1);
-    lastVisibleIndex = resume;
-    updateProgressLabel(resume, images.length);
-
-    if (resume <= 0) {
-      pageLoadQueue.enqueue(
-        pageEls[0] && pageEls[0].querySelector(".page-slot"),
-        null,
-        true
-      );
-      syncReaderProgressFromScroll(pageEls, images.length, relPath);
+    if (start <= 0) {
+      enqueuePrefetchAround(0);
+      syncReaderProgressFromScroll();
       return;
     }
 
-    const prefetchIdx = [resume - 1, resume, resume + 1].filter(
-      (i) => i >= 0 && i < pageEls.length
+    const total = images.length;
+    const prefetchIdx = [start - 1, start, start + 1].filter(
+      (i) => i >= 0 && i < total
     );
     let pending = prefetchIdx.length;
     let finished = false;
@@ -741,19 +941,19 @@
       if (finished) return;
       finished = true;
       resumeScrollTimer = 0;
-      scrollReaderToIndex(resume);
-      syncReaderProgressFromScroll(pageEls, images.length, relPath);
+      scrollReaderToIndex(start);
+      syncReaderProgressFromScroll();
     };
     const onOneSettled = () => {
       pending -= 1;
       if (pending <= 0) finishResumeScroll();
     };
     prefetchIdx.forEach((i) => {
-      pageLoadQueue.enqueue(
-        pageEls[i].querySelector(".page-slot"),
-        onOneSettled,
-        true
+      const slot = els.pages.querySelector(
+        `.page[data-index="${i}"] .page-slot`
       );
+      if (slot) pageLoadQueue.enqueue(slot, onOneSettled, true);
+      else onOneSettled();
     });
     resumeScrollTimer = window.setTimeout(finishResumeScroll, 1200);
   }
@@ -772,7 +972,7 @@
     const seq = ++syncSeq;
     // 前フォルダの段階描画が残らないようにする
     cancelBrowseChunkRender();
-    const { mode, path } = parseHash();
+    const { mode, path, pageIndex } = parseHash();
     const prevPath = current ? current.path || "" : "";
     const nextPath = path || "";
 
@@ -808,7 +1008,7 @@
           setHash("read", path, { replace: true });
           readerCanHistoryBack = true;
         }
-        openReader(data);
+        openReader(data, pageIndex);
         browseScrollSaveLocked = false;
         return;
       }
@@ -908,11 +1108,42 @@
     );
   }
 
-  // Esc でリーダー終了（「一覧へ」と同じ）
+  // Esc でリーダー終了。j/k・矢印・Space でページ送り（既存の sticky 差し引きスクロール）。
   window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && !els.readerView.hidden) {
+    if (els.readerView.hidden) return;
+    if (ev.key === "Escape") {
       closeReaderToList();
+      return;
     }
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    const total = readerImages.length;
+    if (!total) return;
+    if (ev.key === "Home") {
+      ev.preventDefault();
+      goToReaderIndex(0);
+      return;
+    }
+    if (ev.key === "End") {
+      ev.preventDefault();
+      goToReaderIndex(total - 1);
+      return;
+    }
+    let delta = 0;
+    if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "ArrowRight") {
+      delta = 1;
+    } else if (
+      ev.key === "k" ||
+      ev.key === "ArrowUp" ||
+      ev.key === "ArrowLeft"
+    ) {
+      delta = -1;
+    } else if (ev.key === " " || ev.key === "Spacebar") {
+      delta = ev.shiftKey ? -1 : 1;
+    } else {
+      return;
+    }
+    ev.preventDefault();
+    goToReaderIndex(lastVisibleIndex + delta);
   });
 
   syncFromHash();

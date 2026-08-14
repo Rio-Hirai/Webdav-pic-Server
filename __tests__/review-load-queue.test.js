@@ -57,4 +57,39 @@ describe("createPageLoadQueue", () => {
     await Promise.resolve();
     expect(order).toEqual(["hold", "urgent", "normal"]);
   });
+
+  test("readerWindowRange は中央付近の半開区間を返すこと", () => {
+    const { readerWindowRange, sumHeights } = require("../public/js/review-load-queue");
+    expect(readerWindowRange(0, 10, 2)).toEqual({ start: 0, end: 3 });
+    expect(readerWindowRange(5, 10, 2)).toEqual({ start: 3, end: 8 });
+    expect(readerWindowRange(9, 10, 2)).toEqual({ start: 7, end: 10 });
+    expect(readerWindowRange(0, 0, 2)).toEqual({ start: 0, end: 0 });
+    expect(sumHeights([10, 20, 30], 0, 2, 99)).toBe(30);
+    expect(sumHeights([], 0, 3, 10)).toBe(30);
+  });
+
+  test("parseReviewHash は i= を明示ページとして読むこと", () => {
+    const {
+      parseReviewHash,
+      buildReviewHash,
+      truncationNotice,
+    } = require("../public/js/review-load-queue");
+    expect(parseReviewHash("#mode=read&path=work&i=3")).toEqual({
+      mode: "read",
+      path: "work",
+      pageIndex: 3,
+    });
+    expect(parseReviewHash("#mode=read&path=work").pageIndex).toBeNull();
+    expect(parseReviewHash("").pageIndex).toBeNull();
+    expect(buildReviewHash("read", "work", 0)).toBe("#path=work&mode=read&i=0");
+    expect(buildReviewHash("read", "work")).toBe("#path=work&mode=read");
+    expect(
+      truncationNotice({
+        imageTruncated: true,
+        images: new Array(5000),
+        imageCount: 6123,
+      })
+    ).toBe("先頭 5000 枚まで表示しています（全 6123 枚）");
+    expect(truncationNotice({ imageTruncated: false, images: [] })).toBe("");
+  });
 });

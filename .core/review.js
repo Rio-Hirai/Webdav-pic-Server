@@ -40,6 +40,24 @@ const SYMLINK_STAT_CONCURRENCY = 32;
 const COVER_READ_CONCURRENCY = 8;
 /** 表紙 GET の長辺 px（?w=）。本文 PHOTO_SIZE より小さく変換コストを落とす。 */
 const REVIEW_COVER_MAX_PX = 240;
+/** 画像は読み進め用に返す。極端に多い場合のみ打ち切り（UI/JSON 肥大化防止） */
+const IMAGE_HARD_CAP = 5000;
+
+/**
+ * 画像名配列を cap 件に切り、打ち切りフラグを付ける。
+ * @param {string[]} sortedImages
+ * @param {number} [cap]
+ * @returns {{ names: string[], imageCount: number, imageTruncated: boolean }}
+ */
+function applyImageCap(sortedImages, cap) {
+  const limit = cap == null ? IMAGE_HARD_CAP : cap;
+  const names = sortedImages.slice(0, limit);
+  return {
+    names,
+    imageCount: sortedImages.length,
+    imageTruncated: sortedImages.length > names.length,
+  };
+}
 
 /** browse 結果キャッシュ TTL / 上限（長期保持はしない） */
 const BROWSE_CACHE_TTL_MS = 10_000;
@@ -333,9 +351,8 @@ async function browseDirectoryUncached({
   const listed = await listDirectImagesAndDirs(abs);
   const sortedDirs = listed.dirs.slice(0, maxList);
   const sortedImages = listed.imageNames;
-  // 画像は読み進め用に全件返す。極端に多い場合のみ打ち切り（UI/JSON 肥大化防止）
-  const IMAGE_HARD_CAP = 5000;
-  const cappedImages = sortedImages.slice(0, IMAGE_HARD_CAP);
+  const capped = applyImageCap(sortedImages);
+  const cappedImages = capped.names;
 
   const currentRel = toRelPath(rootPath, abs);
   const parentRel =
@@ -378,8 +395,8 @@ async function browseDirectoryUncached({
     name: currentRel === "" ? "" : path.posix.basename(currentRel),
     dirs: dirEntries,
     images,
-    imageCount: sortedImages.length,
-    imageTruncated: sortedImages.length > cappedImages.length,
+    imageCount: capped.imageCount,
+    imageTruncated: capped.imageTruncated,
     readable: cappedImages.length > 0,
   };
 }
@@ -428,5 +445,7 @@ module.exports = {
   clearBrowseCache,
   BROWSE_CACHE_TTL_MS,
   REVIEW_COVER_MAX_PX,
+  IMAGE_HARD_CAP,
+  applyImageCap,
   toCoverUrl,
 };

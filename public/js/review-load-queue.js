@@ -73,5 +73,103 @@
     };
   }
 
-  return { createPageLoadQueue };
+  /**
+   * リーダー仮想化の描画範囲（center を含む radius 前後）。
+   * @param {number} center
+   * @param {number} total
+   * @param {number} radius
+   * @returns {{ start: number, end: number }}
+   */
+  function readerWindowRange(center, total, radius) {
+    const t = Math.max(0, Number(total) || 0);
+    const r = Math.max(0, Number(radius) || 0);
+    if (t === 0) return { start: 0, end: 0 };
+    const c = Math.min(Math.max(0, Number(center) || 0), t - 1);
+    return {
+      start: Math.max(0, c - r),
+      end: Math.min(t, c + r + 1),
+    };
+  }
+
+  /**
+   * heights[i] が無ければ fallback を足す。toExclusive は含まない。
+   * @param {number[]} heights
+   * @param {number} from
+   * @param {number} toExclusive
+   * @param {number} fallback
+   * @returns {number}
+   */
+  function sumHeights(heights, from, toExclusive, fallback) {
+    let n = 0;
+    const fb = fallback > 0 ? fallback : 0;
+    for (let i = from; i < toExclusive; i += 1) {
+      const h = heights && heights[i];
+      n += typeof h === "number" && h > 0 ? h : fb;
+    }
+    return n;
+  }
+
+  /**
+   * リーダー hash。i は画像カードから開くページ（0 始まり）。無いときは null＝保存進捗を使う。
+   * @param {string} raw location.hash
+   * @returns {{ mode: "browse"|"read", path: string, pageIndex: number|null }}
+   */
+  function parseReviewHash(raw) {
+    const hash = String(raw || "").replace(/^#/, "");
+    if (!hash) return { mode: "browse", path: "", pageIndex: null };
+    const params = new URLSearchParams(hash);
+    let pageIndex = null;
+    if (params.has("i")) {
+      const n = parseInt(params.get("i"), 10);
+      if (Number.isFinite(n) && n >= 0) pageIndex = n;
+    }
+    return {
+      mode: params.get("mode") === "read" ? "read" : "browse",
+      path: params.get("path") || "",
+      pageIndex,
+    };
+  }
+
+  /**
+   * リーダー hash 文字列。pageIndex が number のときだけ i= を付ける（0 も明示指定）。
+   * @param {"browse"|"read"} mode
+   * @param {string} path
+   * @param {number} [pageIndex]
+   * @returns {string} 先頭 # 付き。空なら ""
+   */
+  function buildReviewHash(mode, path, pageIndex) {
+    const params = new URLSearchParams();
+    if (path) params.set("path", path);
+    if (mode === "read") params.set("mode", "read");
+    if (
+      mode === "read" &&
+      typeof pageIndex === "number" &&
+      Number.isFinite(pageIndex)
+    ) {
+      params.set("i", String(Math.max(0, pageIndex | 0)));
+    }
+    const next = params.toString();
+    return next ? "#" + next : "";
+  }
+
+  /**
+   * 打ち切りバナー文言。truncated でなければ空。
+   * @param {{ imageTruncated?: boolean, images?: unknown[], imageCount?: number }} data
+   * @returns {string}
+   */
+  function truncationNotice(data) {
+    if (!data || !data.imageTruncated) return "";
+    const shown = (data.images && data.images.length) || 0;
+    const total = data.imageCount != null ? data.imageCount : shown;
+    return `先頭 ${shown} 枚まで表示しています（全 ${total} 枚）`;
+  }
+
+  return {
+    createPageLoadQueue,
+    readerWindowRange,
+    sumHeights,
+    parseReviewHash,
+    buildReviewHash,
+    truncationNotice,
+  };
 });

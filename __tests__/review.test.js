@@ -12,6 +12,8 @@ const {
   resolveUnderRoot,
   browseDirectory,
   clearBrowseCache,
+  applyImageCap,
+  IMAGE_HARD_CAP,
 } = require("../.core/review");
 
 describe("review helpers", () => {
@@ -40,6 +42,20 @@ describe("review helpers", () => {
   test("ROOT 外パスは拒否する", () => {
     const root = path.resolve("/tmp/review-root");
     expect(resolveUnderRoot(root, "../outside")).toBeNull();
+  });
+
+  /**
+   * フィクスチャ: 4 名 / cap=3。5000 件の実ファイルは作らず切り詰め規則だけ見る。
+   */
+  test("applyImageCap は cap 超で truncated になること", () => {
+    const names = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"];
+    expect(applyImageCap(names, 3)).toEqual({
+      names: ["a.jpg", "b.jpg", "c.jpg"],
+      imageCount: 4,
+      imageTruncated: true,
+    });
+    expect(applyImageCap(names, 10).imageTruncated).toBe(false);
+    expect(IMAGE_HARD_CAP).toBe(5000);
   });
 });
 

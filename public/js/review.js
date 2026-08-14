@@ -23,6 +23,7 @@
 
   const STORAGE_THUMBS = "review.thumbs";
   const STORAGE_PROGRESS = "review.progress.";
+  const PROGRESS_MAX_ENTRIES = 80;
   // 設定画面と共通（/setting のダーク切替と同期）
   const STORAGE_THEME = "settings_theme";
 
@@ -107,6 +108,18 @@
   )(PAGE_LOAD_CONCURRENCY, function (slot, done) {
     loadPageSlot(slot, done);
   });
+  /** 進捗 localStorage。作品数が多いと無制限に増えるため件数上限付き。 */
+  let progressStore = null;
+  try {
+    if (RQ.createProgressStore) {
+      progressStore = RQ.createProgressStore(window.localStorage, {
+        prefix: STORAGE_PROGRESS,
+        maxEntries: PROGRESS_MAX_ENTRIES,
+      });
+    }
+  } catch (_) {
+    progressStore = null;
+  }
 
   /**
    * 一覧のスクロール位置を現在パスに紐づけて記憶する。
@@ -579,7 +592,8 @@
 
   function saveProgress(relPath, index) {
     try {
-      localStorage.setItem(STORAGE_PROGRESS + relPath, String(index));
+      if (progressStore) progressStore.save(relPath, index);
+      else localStorage.setItem(STORAGE_PROGRESS + relPath, String(index));
     } catch (_) {
       /* private mode 等 */
     }
@@ -587,6 +601,7 @@
 
   function loadProgress(relPath) {
     try {
+      if (progressStore) return progressStore.load(relPath);
       const v = Number(localStorage.getItem(STORAGE_PROGRESS + relPath));
       return Number.isFinite(v) && v >= 0 ? v : 0;
     } catch (_) {

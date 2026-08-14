@@ -55,6 +55,7 @@ const { memoryCache, preloadFolderImages } = require("./memory-cache");
 
 // ブラウザ向け作品プレビュー（一覧 API のみ。画像本体は既存 WebDAV GET 変換経路を使用）
 const { browseDirectory } = require("./review");
+const { IMAGE_EXTS } = require("./image-exts");
 
 const PassThrough = stream.PassThrough; // ストリーム処理 - PassThrough、pipeline等のストリーム操作、メモリ効率化
 const pipeline = promisify(stream.pipeline); // ストリーム処理 - PassThrough、pipeline等のストリーム操作、メモリ効率化
@@ -203,18 +204,7 @@ function startWebDAV(activeCacheDir) {
   const getMaxList = () => getDynamicConfig("MAX_LIST", 1280); // 最大リスト数 - 最大リスト数
   const getDefaultQuality = () => getDynamicConfig("DEFAULT_QUALITY", 70); // デフォルト品質 - デフォルト品質
 
-  // 画像変換対象の拡張子リスト
-  const IMAGE_EXTS = [
-    ".jpg", // JPEG画像
-    ".jpeg", // JPEG画像
-    ".png", // PNG画像
-    ".tiff", // TIFF画像
-    ".tif", // TIFF画像
-    ".bmp", // BMP画像
-    ".avif", // AVIF画像
-    ".heic", // HEIC画像
-    ".heif", // HEIF画像
-  ];
+  // 画像変換対象の拡張子は `.core/image-exts.js`（プレビュー列挙と同一）
 
   // 一覧・stat の TTL。取得のたびに延命しない（updateAgeOnGet: false）。
   // 1 時間 + 延命だと差し替え画像の mtime が残り、古い WebP を出し続けていた。

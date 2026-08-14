@@ -87,6 +87,20 @@ describe("browseDirectory", () => {
     expect(data.images[0].url).toContain(encodeURIComponent("0001.jpg"));
   });
 
+  /**
+   * フィクスチャ: 葉に x.webp と x.gif。列挙は GET 変換対象と一致（gif は対象外）。
+   */
+  test("webp は列挙し gif は列挙しないこと", async () => {
+    fs.writeFileSync(path.join(tmpRoot, "cat", "work", "x.webp"), "x");
+    fs.writeFileSync(path.join(tmpRoot, "cat", "work", "x.gif"), "x");
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat/work",
+    });
+    expect(data.images.map((i) => i.name)).toContain("x.webp");
+    expect(data.images.map((i) => i.name)).not.toContain("x.gif");
+  });
+
   test("カテゴリ階層では子の表紙推定とディレクトリ一覧を返す", async () => {
     const data = await browseDirectory({
       rootPath: tmpRoot,

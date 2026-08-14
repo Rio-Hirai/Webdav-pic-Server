@@ -4,6 +4,7 @@
  * 呼び出し元: `.core/webdav.js` の `/review/api/*` ハンドラのみ。
  * WebDAV 本体のファイル配信・画像変換には関与しない。
  * 画像本体の URL は ROOT 相対の既存 GET 経路（Sharp/WebP 変換）を指す。
+ * 列挙拡張子は `.core/image-exts.js`（GET 変換対象と同一）。
  *
  * 想定フォルダ階層（ROOT_PATH 配下）:
  * - カテゴリ → 作品 → 巻 → 連番画像
@@ -20,19 +21,9 @@ const fs = require("fs");
 const path = require("path");
 const pLimit = require("./p-limit-compat");
 
-/** WebDAV 側 IMAGE_EXTS と揃える（レビュー対象として列挙する拡張子） */
-const REVIEW_IMAGE_EXTS = new Set([
-  ".jpg",
-  ".jpeg",
-  ".png",
-  ".tiff",
-  ".tif",
-  ".bmp",
-  ".avif",
-  ".heic",
-  ".heif",
-  ".webp",
-]);
+const { IMAGE_EXT_SET } = require("./image-exts");
+/** WebDAV GET 変換対象と同一（`.core/image-exts.js`） */
+const REVIEW_IMAGE_EXTS = IMAGE_EXT_SET;
 
 /** ジャンクション判定の同時 stat 数（遠隔ドライブ向け） */
 const SYMLINK_STAT_CONCURRENCY = 32;

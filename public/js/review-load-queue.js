@@ -1,5 +1,5 @@
 /**
- * リーダー画像の同時ロード上限。
+ * リーダー画像の同時ロード上限と、プレビュー UI のテスト可能なヘルパー。
  * 全ページへ一度に img.src を付けると conversionLimit が埋まり、
  * 一覧へ戻っても変換が止まらない。
  *
@@ -164,6 +164,92 @@
     return `先頭 ${shown} 枚まで表示しています（全 ${total} 枚）`;
   }
 
+  /**
+   * 一覧 UI の契約。実フォルダや DOM に依存せず、混在 CTA / 打ち切り / カード index を返す。
+   * @param {{ path?: string, dirs?: unknown[], images?: unknown[], imageTruncated?: boolean, imageCount?: number }} data
+   * @returns {{ showMixedReadCta: boolean, truncation: string, imageCards: { path: string, index: number }[] }}
+   */
+  function browseUiContract(data) {
+    const images = (data && data.images) || [];
+    const dirs = (data && data.dirs) || [];
+    return {
+      showMixedReadCta: images.length > 0 && dirs.length > 0,
+      truncation: truncationNotice(data),
+      imageCards: images.slice(0, 48).map((_, i) => ({
+        path: (data && data.path) || "",
+        index: i,
+      })),
+    };
+  }
+
+  /**
+   * リーダー進捗の localStorage。件数上限を超えたら最も使っていないパスから捨てる。
+   * @param {Storage|{ getItem: Function, setItem: Function, removeItem: Function, key?: Function, length?: number }} storage
+   * @param {{ prefix?: string, orderKey?: string, maxEntries?: number }} [opts]
+   */
+  function createProgressStore(storage, opts) {
+    const prefix = (opts && opts.prefix) || "review.progress.";
+    const orderKey = (opts && opts.orderKey) || "review.progressOrder";
+    const maxEntries = Math.max(1, (opts && opts.maxEntries) || 80);
+
+    function parseOrder() {
+      try {
+        const raw = JSON.parse(storage.getItem(orderKey) || "[]");
+        return Array.isArray(raw)
+          ? raw.filter((p) => typeof p === "string")
+          : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function existingPathsNotInOrder(order) {
+      const extras = [];
+      if (typeof storage.length !== "number" || typeof storage.key !== "function") {
+        return extras;
+      }
+      const known = new Set(order);
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (!k || k === orderKey || !k.startsWith(prefix)) continue;
+        const p = k.slice(prefix.length);
+        if (!known.has(p)) extras.push(p);
+      }
+      return extras;
+    }
+
+    return {
+      /**
+       * @param {string} relPath
+       * @returns {number}
+       */
+      load(relPath) {
+        try {
+          const v = Number(storage.getItem(prefix + relPath));
+          return Number.isFinite(v) && v >= 0 ? v : 0;
+        } catch (_) {
+          return 0;
+        }
+      },
+      /**
+       * @param {string} relPath
+       * @param {number} index
+       */
+      save(relPath, index) {
+        const pathKey = String(relPath || "");
+        storage.setItem(prefix + pathKey, String(index));
+        let order = parseOrder().filter((p) => p !== pathKey);
+        order.push(pathKey);
+        order = existingPathsNotInOrder(order).concat(order);
+        while (order.length > maxEntries) {
+          const drop = order.shift();
+          storage.removeItem(prefix + drop);
+        }
+        storage.setItem(orderKey, JSON.stringify(order));
+      },
+    };
+  }
+
   return {
     createPageLoadQueue,
     readerWindowRange,
@@ -171,5 +257,7 @@
     parseReviewHash,
     buildReviewHash,
     truncationNotice,
+    browseUiContract,
+    createProgressStore,
   };
 });

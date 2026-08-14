@@ -142,4 +142,17 @@ describe("WebDAV Server (WebDAVサーバー)", () => {
       windowBits: 15,
     });
   });
+
+  /**
+   * フィクスチャ: 既定 640。w=240 は表紙。w=9000 は範囲外で既定。w=800 は既定より大きいので 640。
+   */
+  test("parseRequestedPhotoSize は ?w= を既定長辺以下に収めること", () => {
+    const parse = webdav.__private.parseRequestedPhotoSize;
+    expect(parse("/a.jpg", 640)).toBe(640);
+    expect(parse("/a.jpg?w=240", 640)).toBe(240);
+    expect(parse("/a.jpg?q=10&w=240", 640)).toBe(240);
+    expect(parse("/a.jpg?w=800", 640)).toBe(640);
+    expect(parse("/a.jpg?w=99", 640)).toBe(640);
+    expect(parse("/a.jpg?w=9000", 640)).toBe(640);
+  });
 });

@@ -6,7 +6,7 @@
  * - 品質・サイズは ?q= を付けず DEFAULT_QUALITY / PHOTO_SIZE に統一する
  * - 読み込み中は全画面オーバーレイ。空フォルダ / 失敗は #browseStatus
  * - リーダー画像は同時 6 枚まで（全ページ一斉 src はしない）
- * - 混在フォルダはサムネイル OFF でも「直下を読む」導線を出す
+ * - 表紙 img は ?w=240（本文 PHOTO_SIZE より小さい変換）
  * - WebDAV クライアント向け挙動には触れない（別プレフィックスの閲覧専用）
  */
 
@@ -122,6 +122,13 @@
       browseScrollSaveRaf = 0;
       saveCurrentBrowseScroll();
     });
+  }
+
+  /** 一覧サムネイル（表紙変換）を使うか。既定オフ。 */
+  function withCoverSize(url) {
+    if (!url) return url;
+    if (/[?&]w=\d+/.test(url)) return url;
+    return url + (url.includes("?") ? "&" : "?") + "w=240";
   }
 
   /** 一覧サムネイル（表紙変換）を使うか。既定オフ。 */
@@ -366,7 +373,7 @@
     const href = `#${escapeHtml(new URLSearchParams({ path: d.path }).toString())}`;
     if (showThumbs) {
       const cover = d.coverUrl
-        ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(d.coverUrl)}" alt="" />`
+        ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withCoverSize(d.coverUrl))}" alt="" />`
         : `<div class="cover placeholder" aria-hidden="true"></div>`;
       return `
           <a class="card" href="${href}" data-path="${escapeHtml(d.path)}">
@@ -404,7 +411,7 @@
       for (const img of data.images.slice(0, 48)) {
         parts.push(`
           <button type="button" class="card image-card" data-read-path="${escapeHtml(data.path || "")}">
-            <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(img.url)}" alt="${escapeHtml(img.name)}" />
+            <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withCoverSize(img.url))}" alt="${escapeHtml(img.name)}" />
             <div class="card-body">
               <div class="card-title">${escapeHtml(img.name)}</div>
             </div>

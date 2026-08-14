@@ -85,6 +85,7 @@ describe("browseDirectory", () => {
     const work = data.dirs.find((d) => d.name === "work");
     expect(work.readable).toBe(true);
     expect(work.coverUrl).toContain("0001.jpg");
+    expect(work.coverUrl).toContain("w=240");
   });
 
   test("includeCovers=false では表紙探索せず coverUrl を付けない", async () => {
@@ -139,6 +140,33 @@ describe("browseDirectory", () => {
     });
     expect(inside.readable).toBe(true);
     expect(inside.images.map((i) => i.name)).toEqual(["0001.jpg"]);
+  });
+
+  /**
+   * フィクスチャ: 親/via-link → 実体に 0001.jpg。旧実装は isFile のみでカバー無し。
+   */
+  test("表紙探索はジャンクション配下の画像を拾うこと", async () => {
+    const target = path.join(tmpRoot, "cover-target");
+    const linkParent = path.join(tmpRoot, "cover-parent");
+    fs.mkdirSync(target, { recursive: true });
+    fs.mkdirSync(linkParent, { recursive: true });
+    fs.writeFileSync(path.join(target, "0001.jpg"), "x");
+    const linkPath = path.join(linkParent, "via-link");
+    try {
+      fs.symlinkSync(target, linkPath, "junction");
+    } catch (e) {
+      fs.symlinkSync(target, linkPath, "dir");
+    }
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cover-parent",
+      includeCovers: true,
+    });
+    const via = data.dirs.find((d) => d.name === "via-link");
+    expect(via).toBeTruthy();
+    expect(via.coverUrl).toContain("0001.jpg");
+    expect(via.coverUrl).toContain("w=240");
+    expect(via.readable).toBe(true);
   });
 
   test("短命キャッシュ HIT では同一オブジェクトを返す", async () => {

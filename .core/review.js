@@ -36,6 +36,10 @@ const REVIEW_IMAGE_EXTS = new Set([
 
 /** ジャンクション判定の同時 stat 数（遠隔ドライブ向け） */
 const SYMLINK_STAT_CONCURRENCY = 32;
+/** 表紙探索の同時 readdir 数。直列だと MAX_LIST 件の NAS 往復になる。 */
+const COVER_READ_CONCURRENCY = 8;
+/** 表紙 GET の長辺 px（?w=）。本文 PHOTO_SIZE より小さく変換コストを落とす。 */
+const REVIEW_COVER_MAX_PX = 240;
 
 /** browse 結果キャッシュ TTL / 上限（長期保持はしない） */
 const BROWSE_CACHE_TTL_MS = 10_000;
@@ -88,6 +92,111 @@ function toUrlPath(relPath) {
     .filter(Boolean)
     .map((p) => encodeURIComponent(p));
   return "/" + parts.join("/");
+}
+
+/**
+ * 表紙用 URL。本文より小さい ?w= を付け、変換キャッシュキーが本文と分かれる。
+ * @param {string} relPath
+ * @returns {string}
+ */
+function toCoverUrl(relPath) {
+  return `${toUrlPath(relPath)}?w=${REVIEW_COVER_MAX_PX}`;
+}
+
+/**
+ * 直下のディレクトリ名と画像名（自然順）。ジャンクションは stat して含める。
+ * @param {string} abs
+ * @returns {Promise<{ dirs: string[], imageNames: string[] }>}
+ */
+async function listDirectImagesAndDirs(abs) {
+  const dirents = await fs.promises.readdir(abs, { withFileTypes: true });
+  const dirs = [];
+  const imageNames = [];
+  /** @type {import("fs").Dirent[]} */
+  const symlinkEnts = [];
+
+  for (const d of dirents) {
+    if (d.name === "desktop.ini" || d.name.startsWith(".")) continue;
+    if (d.isDirectory()) {
+      dirs.push(d.name);
+      continue;
+    }
+    if (d.isSymbolicLink()) {
+      symlinkEnts.push(d);
+      continue;
+    }
+    if (d.isFile() && isImageName(d.name)) imageNames.push(d.name);
+  }
+
+  if (symlinkEnts.length > 0) {
+    const limit = pLimit(SYMLINK_STAT_CONCURRENCY);
+    await Promise.all(
+      symlinkEnts.map((d) =>
+        limit(async () => {
+          try {
+            const linkSt = await fs.promises.stat(path.join(abs, d.name));
+            if (linkSt.isDirectory()) dirs.push(d.name);
+            else if (linkSt.isFile() && isImageName(d.name)) {
+              imageNames.push(d.name);
+            }
+          } catch (_) {
+            /* 壊れたリンクは一覧から除外 */
+          }
+        })
+      )
+    );
+  }
+
+  return {
+    dirs: naturalSortNames(dirs),
+    imageNames: naturalSortNames(imageNames),
+  };
+}
+
+/**
+ * 子フォルダの表紙 URL と直下枚数。
+ * 巻がジャンクションの場合も listDirectImagesAndDirs 経由で拾う。
+ * @param {string} parentAbs
+ * @param {string} currentRel
+ * @param {string} name
+ * @returns {Promise<object>}
+ */
+async function coverInfoForChild(parentAbs, currentRel, name) {
+  const childRel = currentRel ? `${currentRel}/${name}` : name;
+  let childImageCount = 0;
+  let coverUrl = null;
+  try {
+    const childAbs = path.join(parentAbs, name);
+    const listed = await listDirectImagesAndDirs(childAbs);
+    childImageCount = listed.imageNames.length;
+    if (listed.imageNames[0]) {
+      coverUrl = toCoverUrl(`${childRel}/${listed.imageNames[0]}`);
+    } else {
+      for (const sd of listed.dirs.slice(0, 8)) {
+        try {
+          const subListed = await listDirectImagesAndDirs(
+            path.join(childAbs, sd)
+          );
+          if (subListed.imageNames[0]) {
+            coverUrl = toCoverUrl(`${childRel}/${sd}/${subListed.imageNames[0]}`);
+            break;
+          }
+        } catch (_) {
+          /* サブフォルダ読めなければスキップ */
+        }
+      }
+    }
+  } catch (_) {
+    /* 子を読めなくても一覧自体は返す */
+  }
+  return {
+    name,
+    type: "dir",
+    path: childRel,
+    imageCount: childImageCount,
+    coverUrl,
+    readable: childImageCount > 0,
+  };
 }
 
 /**
@@ -221,49 +330,9 @@ async function browseDirectoryUncached({
     throw err;
   }
 
-  const dirents = await fs.promises.readdir(abs, { withFileTypes: true });
-  const dirs = [];
-  const imageNames = [];
-  /** @type {import("fs").Dirent[]} */
-  const symlinkEnts = [];
-
-  for (const d of dirents) {
-    if (d.name === "desktop.ini" || d.name.startsWith(".")) continue;
-    // Windows ジャンクション / シンボリックリンクは Dirent#isDirectory() が false になり得る。
-    // WebDAV 本体と同様に辿れるよう、リンクは stat で実体を見て判定する。
-    if (d.isDirectory()) {
-      dirs.push(d.name);
-      continue;
-    }
-    if (d.isSymbolicLink()) {
-      symlinkEnts.push(d);
-      continue;
-    }
-    if (d.isFile() && isImageName(d.name)) imageNames.push(d.name);
-  }
-
-  // ジャンクション多数時の直列 await を避け、同時数を制限して並列 stat する
-  if (symlinkEnts.length > 0) {
-    const limit = pLimit(SYMLINK_STAT_CONCURRENCY);
-    await Promise.all(
-      symlinkEnts.map((d) =>
-        limit(async () => {
-          try {
-            const linkSt = await fs.promises.stat(path.join(abs, d.name));
-            if (linkSt.isDirectory()) dirs.push(d.name);
-            else if (linkSt.isFile() && isImageName(d.name)) {
-              imageNames.push(d.name);
-            }
-          } catch (_) {
-            /* 壊れたリンクは一覧から除外 */
-          }
-        })
-      )
-    );
-  }
-
-  const sortedDirs = naturalSortNames(dirs).slice(0, maxList);
-  const sortedImages = naturalSortNames(imageNames);
+  const listed = await listDirectImagesAndDirs(abs);
+  const sortedDirs = listed.dirs.slice(0, maxList);
+  const sortedImages = listed.imageNames;
   // 画像は読み進め用に全件返す。極端に多い場合のみ打ち切り（UI/JSON 肥大化防止）
   const IMAGE_HARD_CAP = 5000;
   const cappedImages = sortedImages.slice(0, IMAGE_HARD_CAP);
@@ -274,63 +343,23 @@ async function browseDirectoryUncached({
       ? null
       : currentRel.split("/").slice(0, -1).join("/");
 
-  const dirEntries = [];
-  for (const name of sortedDirs) {
-    const childRel = currentRel ? `${currentRel}/${name}` : name;
-    let childImageCount = 0;
-    let coverUrl = null;
-
-    // サムネイルなしモードでは子フォルダを開かない（カテゴリ数千件での負荷回避）
-    if (includeCovers) {
-      try {
-        const childAbs = path.join(abs, name);
-        const childEnts = await fs.promises.readdir(childAbs, {
-          withFileTypes: true,
-        });
-        const childImgs = naturalSortNames(
-          childEnts
-            .filter((e) => e.isFile() && isImageName(e.name))
-            .map((e) => e.name)
-        );
-        childImageCount = childImgs.length;
-        if (childImgs[0]) {
-          coverUrl = toUrlPath(`${childRel}/${childImgs[0]}`);
-        } else {
-          // 巻フォルダ配下など、1 段下に画像がある場合の表紙推定
-          const subDirs = childEnts.filter((e) => e.isDirectory()).slice(0, 8);
-          for (const sd of naturalSortNames(subDirs.map((e) => e.name))) {
-            try {
-              const subAbs = path.join(childAbs, sd);
-              const subEnts = await fs.promises.readdir(subAbs, {
-                withFileTypes: true,
-              });
-              const subImgs = naturalSortNames(
-                subEnts
-                  .filter((e) => e.isFile() && isImageName(e.name))
-                  .map((e) => e.name)
-              );
-              if (subImgs[0]) {
-                coverUrl = toUrlPath(`${childRel}/${sd}/${subImgs[0]}`);
-                break;
-              }
-            } catch (_) {
-              /* サブフォルダ読めなければスキップ */
-            }
-          }
-        }
-      } catch (_) {
-        /* 子を読めなくても一覧自体は返す */
-      }
-    }
-
-    dirEntries.push({
+  let dirEntries;
+  if (includeCovers) {
+    const coverLimit = pLimit(COVER_READ_CONCURRENCY);
+    dirEntries = await Promise.all(
+      sortedDirs.map((name) =>
+        coverLimit(() => coverInfoForChild(abs, currentRel, name))
+      )
+    );
+  } else {
+    dirEntries = sortedDirs.map((name) => ({
       name,
       type: "dir",
-      path: childRel,
-      imageCount: childImageCount,
-      coverUrl,
-      readable: childImageCount > 0,
-    });
+      path: currentRel ? `${currentRel}/${name}` : name,
+      imageCount: 0,
+      coverUrl: null,
+      readable: false,
+    }));
   }
 
   const images = cappedImages.map((name) => {
@@ -398,4 +427,6 @@ module.exports = {
   browseDirectory,
   clearBrowseCache,
   BROWSE_CACHE_TTL_MS,
+  REVIEW_COVER_MAX_PX,
+  toCoverUrl,
 };

@@ -79,6 +79,23 @@ function decodeUrlPath(urlPath) {
 }
 
 /**
+ * プレビュー表紙など ?w= で長辺 px を上書きする。
+ * 欠落・範囲外は defaultSize。設定の PHOTO_SIZE より大きくしない（本文より粗い表紙用）。
+ * @param {string} url
+ * @param {number} defaultSize
+ * @returns {number}
+ */
+function parseRequestedPhotoSize(url, defaultSize) {
+  const cap =
+    typeof defaultSize === "number" && defaultSize > 0 ? defaultSize : 8192;
+  const m = String(url || "").match(/[?&]w=(\d+)/);
+  if (!m) return defaultSize;
+  const w = parseInt(m[1], 10);
+  if (!Number.isFinite(w) || w < 100 || w > 8192) return defaultSize;
+  return Math.min(w, cap);
+}
+
+/**
  * PROPFIND 等の全文 gzip。level 9 は CPU が重いので 5。
  * ストリーミング gzip にはしない（ヘッダ確定後の Content-Encoding 判定を維持）。
  */
@@ -1279,6 +1296,10 @@ function startWebDAV(activeCacheDir) {
               const quality = qParam // 品質パラメータが存在する場合は品質パラメータを取得
                 ? Math.min(Math.max(parseInt(qParam, 10), 30), 90) // 品質パラメータを30-90の範囲に制限
                 : getDefaultQuality(); // デフォルト品質を取得して品質パラメータを設定
+              const photoSize = parseRequestedPhotoSize(
+                req.url,
+                getPhotoSize()
+              );
 
               /**
                * キャッシュキー（メモリ・ファイル共通）。
@@ -1286,7 +1307,7 @@ function startWebDAV(activeCacheDir) {
                */
               const key = buildConversionCacheKeyFromSettings({
                 fullPath,
-                photoSize: getPhotoSize(),
+                photoSize,
                 quality,
                 mtimeMs: st.mtimeMs,
                 size: st.size,
@@ -1565,7 +1586,7 @@ function startWebDAV(activeCacheDir) {
                   displayPath, // 表示パス
                   cachePath: shouldCache ? cachePath : null, // キャッシュパス
                   quality, // 品質
-                  Photo_Size: getPhotoSize(), // 写真サイズ
+                  Photo_Size: photoSize, // 写真サイズ（?w= は表紙用の短い辺）
                   res, // レスポンス
                   clientIP, // クライアントIP
                   originalSize: st.size,
@@ -1896,5 +1917,6 @@ module.exports = {
     handleConditionalAndRange,
     decodeUrlPath,
     GZIP_OPTIONS,
+    parseRequestedPhotoSize,
   },
 };

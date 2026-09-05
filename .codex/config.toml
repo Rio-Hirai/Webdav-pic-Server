@@ -1,0 +1,9 @@
+# このリポジトリの既定。既存タスクや UI / CLI の明示指定を遡って変更しない。
+model = "gpt-6-astra"
+model_reasoning_effort = "high"
+
+[agents]
+enabled = true
+default_subagent_model = "gpt-5.6-luna"
+default_subagent_reasoning_effort = "xhigh"
+max_concurrent_threads_per_session = 2

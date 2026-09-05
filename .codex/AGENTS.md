@@ -1,31 +1,25 @@
-# Webdav-pic-Server - Codex Guide
+# Webdav-pic-Server — Codex Guide
 
-Node.js / CommonJS の単一プロセス WebDAV 画像変換サーバー。Sharp を主経路にし、HEIC/HEIF や Sharp 失敗時は ImageMagick にフォールバックする。
+Node.js >=25 / CommonJS の単一プロセス WebDAV 画像変換サーバー。主担当は GPT-6 Astra / high。要件、設計、統合、最終レビューに責任を持つ。
 
-## まず確認すること
+## 作業の進め方
 
-- 作業前に `git status --short` を確認し、未追跡ファイルもレビュー対象に含める。
-- 設定画面を変更したら `public/settings.html`, `public/js/settings.js`, `public/css/settings.css` をセットで見る。
-- `public/settings.html` が外部 JS/CSS を参照している場合、その参照先が Git 追跡対象になっているか確認する。
-- テストは npm が壊れている環境では `node .\node_modules\jest\bin\jest.js` で直接実行できる。
+- ユーザーの明示指示を本ガイドやSkillの運用指針より優先する。通常の可逆的な修正・読取・検証は依頼範囲で進め、不要な再承認を挟まない。
+- 仕様の選択が結果を左右する場合は必要な点だけ質問し、回答に依存しない作業を進める。Skillを理由に停止する場合は、該当ファイルと具体的な指示を示す。
+- 説明は簡潔な日本語。変更結果、検証、未解決事項を伝える。コミット・pushは明示依頼時のみ。
+- 最初に `git status --short` を確認する。既存変更を保持し、新規ファイルと無視設定も確認する。
+- `.cursor/` は参照専用。Cursor用のモデル選択や書込指示をCodexへ引き継がず、訂正・自動同期もしない。
+- [モデル運用](rules/model-routing.md)を適用する。独立して並行でき、確認費用が直接実施より小さい限定作業は、安価なサブエージェントへ委譲する。本ガイドはその範囲の委譲を指示する。
+- [構成と不変条件](rules/project-overview.md)は初回のコード調査時、[検証方針](rules/validation.md)は変更に応じて読む。全Skillや全ルールを毎回読み込まない。
 
-## 重要な設計メモ
+## 必要なSkillだけ選ぶ
 
-- ランタイム設定の正は `config.json`。古い `config.txt` 表記はドキュメント残りと扱う。
-- `.core/config.js` は初回 `loadConfig()` と getter を持つ。定期監視は `main.js` のみが担当する。
-- `MAX_CONCURRENCY`, `SHARP_MEMORY_LIMIT`, `SHARP_PIXEL_LIMIT` の変更は `configureSharp()` と `reinitializeConcurrency()` の再適用経路を確認する。
-- `MAGICK_PATH` のような動的設定値は、モジュール読み込み時の定数に閉じ込めない。getter 経由で実行時値を読む。
-- `config.json` の値は `.core/config.js` の `validateConfigValue()` の範囲と一致させる。範囲外の値はデフォルトに落ちる。
+| 作業 | Skill |
+|---|---|
+| 限定作業の分担・モデル昇格 | [webdav-codex-delegation](skills/webdav-codex-delegation/SKILL.md) |
+| 設定キー・検証・保存・動的反映 | [webdav-codex-config](skills/webdav-codex-config/SKILL.md) |
+| WebDAV・画像変換・キャッシュ・並列処理 | [webdav-codex-backend](skills/webdav-codex-backend/SKILL.md) |
+| 設定画面・作品プレビューUI | [webdav-codex-ui](skills/webdav-codex-ui/SKILL.md) |
 
-## レビュー時の重点
-
-- `/setting/save` は管理操作なので、認証・ローカルバインド・CSRF 耐性を明示的に確認する。
-- 静的ファイル配信や WebDAV パス解決はルート外アクセス拒否と URL デコード失敗時の応答を確認する。
-- `setInterval` を追加・起動するコードは、テストで clear できるか、または `.unref()` してプロセス終了を妨げないか確認する。
-- `innerHTML` を使う場合は、入力元が完全に内部生成か、エスケープ済みかを確認する。
-
-## .cursor との役割分担
-
-- `.codex/AGENTS.md`: Codex が作業開始時に読む短い運用ガイド。
-- `.cursor/AGENTS.md`: Cursor 向けの概要とルール一覧。
-- `.cursor/rules/*.mdc`: ファイル種別ごとの詳細ルール。重複は許容するが、チェックリストはできるだけ各領域のルールへ寄せる。
+`rules/*.md` は索引から必要時に読む指示文書。`.rules` の実行許可ポリシーではない。
+配置・モデル設定の反映条件は [README.md](README.md)。

@@ -105,4 +105,22 @@ describe("Config Validation (設定検証)", () => {
     const unknown = sanitizeConfigForSave({ CUSTOM_FLAG: "keep" }, {});
     expect(unknown.CUSTOM_FLAG).toBe("keep");
   });
+
+  test.each([
+    ["WEBP_EFFORT", "getWebpEffort", 1],
+    ["WEBP_EFFORT_FAST", "getWebpEffortFast", 0],
+  ])("%s は保存時と実行時の双方で0-6に制限すること", (key, getter, fallback) => {
+    for (const valid of [0, 6]) {
+      const saved = config.sanitizeConfigForSave({ [key]: valid }, { [key]: 4 });
+      expect(saved[key]).toBe(valid);
+      process.env[key] = String(saved[key]);
+      expect(config[getter]()).toBe(valid);
+    }
+    for (const invalid of [-1, 7, 99, "invalid"]) {
+      expect(config.sanitizeConfigForSave({ [key]: invalid }, { [key]: 4 })[key]).toBe(4);
+      expect(config.sanitizeConfigForSave({ [key]: invalid }, { [key]: 99 })[key]).toBe(fallback);
+      process.env[key] = String(invalid);
+      expect(config[getter]()).toBe(fallback);
+    }
+  });
 });

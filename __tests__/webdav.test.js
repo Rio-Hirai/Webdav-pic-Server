@@ -117,6 +117,62 @@ describe("WebDAV Server (WebDAVサーバー)", () => {
     });
   });
 
+  test.each([
+    ['"old"', false],
+    ['"current"', true],
+    ['W/"current", "other"', true],
+    ["*", true],
+  ])("If-None-Match %s を更新日時より優先すること", (etag, expected) => {
+    const date = "Sat, 05 Sep 2026 00:00:00 GMT";
+    expect(webdav.__private.isNotModified(
+      { headers: { "if-none-match": etag, "if-modified-since": date } },
+      { ETag: '"current"', "Last-Modified": date }
+    )).toBe(expected);
+  });
+
+  test("ETag条件がない場合だけ更新日時で再検証すること", () => {
+    const date = "Sat, 05 Sep 2026 00:00:00 GMT";
+    expect(webdav.__private.isNotModified(
+      { headers: { "if-modified-since": date } },
+      { "Last-Modified": date }
+    )).toBe(true);
+    expect(webdav.__private.isNotModified(
+      { headers: { "if-none-match": '"old"', "if-modified-since": date } },
+      { "Last-Modified": date }
+    )).toBe(false);
+  });
+
+  test.each([
+    [undefined, true],
+    ['"current"', true],
+    ['"old"', false],
+    ['W/"current"', false],
+    ["Sat, 05 Sep 2026 00:00:00 GMT", true],
+    ["Fri, 04 Sep 2026 00:00:00 GMT", false],
+    ["Sun, 06 Sep 2026 00:00:00 GMT", false],
+    ["invalid", false],
+  ])("If-Range %s が一致した場合だけ部分取得すること", (validator, partial) => {
+    const res = { writeHead: jest.fn(), end: jest.fn() };
+    const result = webdav.__private.handleConditionalAndRange(
+      { headers: { range: "bytes=2-4", "if-range": validator } }, res,
+      { ETag: '"current"', "Last-Modified": "Sat, 05 Sep 2026 00:00:00 GMT" }, 10
+    );
+    expect(result).toEqual({ handled: false, range: partial ? { start: 2, end: 4 } : null });
+    expect(res.writeHead).not.toHaveBeenCalled();
+  });
+
+  test("If-Range不一致なら無効なRangeも無視し、304条件は先に評価すること", () => {
+    const res = { writeHead: jest.fn(), end: jest.fn() };
+    const headers = { ETag: '"current"' };
+    expect(webdav.__private.handleConditionalAndRange(
+      { headers: { range: "bytes=100-", "if-range": '"old"' } }, res, headers, 10
+    )).toEqual({ handled: false, range: null });
+    expect(webdav.__private.handleConditionalAndRange(
+      { headers: { range: "bytes=2-4", "if-range": '"old"', "if-none-match": '"current"' } }, res, headers, 10
+    )).toEqual({ handled: true });
+    expect(res.writeHead).toHaveBeenCalledWith(304, expect.any(Object));
+  });
+
   /**
    * フィクスチャ: 通常パスと日本語 % エンコードはデコード成功。
    * 壊れた % 列は URIError になるため null（呼び出し元は 400）。

@@ -41,9 +41,10 @@ const logger = {
   flush: () => {}, // フラッシュ（互換性のため）
 };
 
-// ImageMagickコマンドパス設定
-// 環境変数MAGICK_PATHが設定されていればそれを使用、未設定の場合は"magick"をデフォルトとする
-const MAGICK_CMD = process.env.MAGICK_PATH || "magick";
+// 初回の loadConfig と設定再読込の両方を、コマンド実行時に反映する。
+function getMagickCommand() {
+  return getDynamicConfig("MAGICK_PATH", "magick");
+}
 
 // 設定ファイル監視と動的設定更新機能
 const CONFIG_FILE = path.join(__dirname, "..", "config.json");
@@ -126,17 +127,6 @@ function validateConfigValue(key, value, defaultValue) {
           );
           return defaultValue;
         }
-        break;
-      case "WEBP_EFFORT":
-      case "WEBP_EFFORT_FAST":
-        // Sharp の webp effort は 0-6 の範囲。
-        if (numValue < 0 || numValue > 6) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (Sharp の effort は 0-6 の範囲)`
-          );
-          return defaultValue;
-        }
-        return numValue; // 明示的に数値を返す
         break;
       case "CACHE_TTL_MS":
         if (numValue < 60000 || numValue > 86400000) {
@@ -265,6 +255,13 @@ function validateConfigValue(key, value, defaultValue) {
     if (isNaN(numValue) || numValue < 0) {
       logger.warn(
         `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (数値が無効)`
+      );
+      return defaultValue;
+    }
+    // EFFORT は上の SIZE / MEMORY 等の分岐に入らないため、ここで上限を検証する。
+    if ((key === "WEBP_EFFORT" || key === "WEBP_EFFORT_FAST") && numValue > 6) {
+      logger.warn(
+        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (Sharp の effort は 0-6 の範囲)`
       );
       return defaultValue;
     }
@@ -692,7 +689,8 @@ const getWebpReductionEffort = () =>
 
 module.exports = {
   logger, // ロガー
-  MAGICK_CMD, // ImageMagickコマンド
+  getMagickCommand,
+  get MAGICK_CMD() { return getMagickCommand(); }, // 既存のプロパティ参照との互換性
   getDynamicConfig, // 動的設定読み込み関数
   validateConfigValue, // 設定値検証
   sanitizeConfigForSave, // /setting/save 用の正規化

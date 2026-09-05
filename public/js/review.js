@@ -626,7 +626,12 @@
    * @param {() => void} [onSettled] load/error 後
    */
   function loadPageSlot(slot, onSettled) {
-    if (!slot || slot.querySelector("img") || slot.dataset.loading === "1") {
+    if (
+      !slot ||
+      !slot.isConnected ||
+      slot.querySelector("img") ||
+      slot.dataset.loading === "1"
+    ) {
       if (onSettled) onSettled();
       return;
     }
@@ -641,12 +646,15 @@
     im.alt = "";
     im.decoding = "async";
     const settle = () => {
-      slot.classList.add("is-loaded");
-      const figure = slot.closest(".page");
-      if (figure) {
-        const i = Number(figure.dataset.index);
-        const h = figure.offsetHeight;
-        if (Number.isFinite(i) && h > 0) pageHeights[i] = h;
+      if (slot.isConnected) {
+        slot.classList.add("is-loaded");
+        slot.style.height = "";
+        const figure = slot.closest(".page");
+        if (figure && figure.isConnected) {
+          const i = Number(figure.dataset.index);
+          const h = figure.offsetHeight;
+          if (Number.isFinite(i) && h > 0) pageHeights[i] = h;
+        }
       }
       if (onSettled) onSettled();
     };
@@ -654,11 +662,13 @@
     im.addEventListener(
       "error",
       () => {
-        slot.classList.add("error");
-        slot.insertAdjacentHTML(
-          "beforeend",
-          `<span class="err-msg">読み込み失敗</span>`
-        );
+        if (slot.isConnected) {
+          slot.classList.add("error");
+          slot.insertAdjacentHTML(
+            "beforeend",
+            `<span class="err-msg">読み込み失敗</span>`
+          );
+        }
         settle();
       },
       { once: true }
@@ -699,6 +709,11 @@
         <div class="page-slot" data-src="${escapeHtml(img.url)}">
           <span class="page-num">${index + 1}</span>
         </div>`;
+    const slot = figure.querySelector(".page-slot");
+    const knownHeight = pageHeights[index];
+    if (slot && Number.isFinite(knownHeight) && knownHeight > 0) {
+      slot.style.height = `${knownHeight}px`;
+    }
     return figure;
   }
 
@@ -721,6 +736,41 @@
       },
       { root: null, rootMargin: "200px 0px", threshold: 0.01 }
     );
+  }
+
+  function readerSpacer(pos, height) {
+    const selector = `.page-spacer[data-pos="${pos}"]`;
+    let spacer = els.pages.querySelector(selector);
+    if (height > 0) {
+      if (!spacer) {
+        spacer = document.createElement("div");
+        spacer.className = "page-spacer";
+        spacer.dataset.pos = pos;
+        const firstPage = els.pages.querySelector(".page");
+        const bottomSpacer = els.pages.querySelector(
+          '.page-spacer[data-pos="bottom"]'
+        );
+        if (pos === "top" && firstPage) {
+          els.pages.insertBefore(spacer, firstPage);
+        } else if (pos === "top" && bottomSpacer) {
+          els.pages.insertBefore(spacer, bottomSpacer);
+        } else {
+          els.pages.appendChild(spacer);
+        }
+      }
+      spacer.style.height = `${height}px`;
+    } else if (spacer) {
+      spacer.remove();
+    }
+    return spacer;
+  }
+
+  function appendReaderPage(figure) {
+    const bottomSpacer = els.pages.querySelector(
+      '.page-spacer[data-pos="bottom"]'
+    );
+    if (bottomSpacer) els.pages.insertBefore(figure, bottomSpacer);
+    else els.pages.appendChild(figure);
   }
 
   /**
@@ -751,7 +801,6 @@
       ? RQ.readerWindowRange(center, total, READER_WINDOW_RADIUS)
       : { start: 0, end: total };
     if (
-      (!opts || !opts.force) &&
       range.start === winStart &&
       range.end === winEnd &&
       els.pages.querySelector(".page")
@@ -759,36 +808,73 @@
       return;
     }
 
+    const preserveScroll = !!(opts && opts.preserveScroll);
     const scrollY = window.scrollY;
+    const anchorIndex = lastVisibleIndex;
+    const anchorBefore = preserveScroll
+      ? els.pages.querySelector(`.page[data-index="${anchorIndex}"]`)
+      : null;
+    const anchorTop = anchorBefore
+      ? anchorBefore.getBoundingClientRect().top
+      : null;
     captureVisiblePageHeights();
-    if (pageObserver) pageObserver.disconnect();
-
     const topH = spacerPixelHeight(0, range.start);
     const botH = spacerPixelHeight(range.end, total);
-    els.pages.innerHTML = "";
-    if (topH > 0) {
-      const topSp = document.createElement("div");
-      topSp.className = "page-spacer";
-      topSp.dataset.pos = "top";
-      topSp.style.height = `${topH}px`;
-      els.pages.appendChild(topSp);
+
+    const existingPages = Array.from(els.pages.querySelectorAll(".page"));
+    existingPages.forEach((figure) => {
+      const index = Number(figure.dataset.index);
+      if (index < range.start || index >= range.end) {
+        if (pageObserver) pageObserver.unobserve(figure);
+        figure.remove();
+      }
+    });
+
+    readerSpacer("top", topH);
+    const firstPage = els.pages.querySelector(".page");
+    if (!firstPage) {
+      for (let i = range.start; i < range.end; i += 1) {
+        appendReaderPage(createPageFigure(readerImages[i], i));
+      }
+    } else {
+      const firstIndex = Number(firstPage.dataset.index);
+      for (let i = range.start; i < firstIndex; i += 1) {
+        els.pages.insertBefore(createPageFigure(readerImages[i], i), firstPage);
+      }
+      const pageEls = els.pages.querySelectorAll(".page");
+      const lastPage = pageEls[pageEls.length - 1];
+      const lastIndex = Number(lastPage.dataset.index);
+      for (let i = lastIndex + 1; i < range.end; i += 1) {
+        appendReaderPage(createPageFigure(readerImages[i], i));
+      }
     }
-    for (let i = range.start; i < range.end; i += 1) {
-      els.pages.appendChild(createPageFigure(readerImages[i], i));
-    }
-    if (botH > 0) {
-      const botSp = document.createElement("div");
-      botSp.className = "page-spacer";
-      botSp.dataset.pos = "bottom";
-      botSp.style.height = `${botH}px`;
-      els.pages.appendChild(botSp);
-    }
+    readerSpacer("bottom", botH);
     winStart = range.start;
     winEnd = range.end;
     ensurePageObserver();
-    els.pages.querySelectorAll(".page").forEach((el) => pageObserver.observe(el));
-    if (opts && opts.preserveScroll) {
-      window.scrollTo({ top: scrollY, left: 0, behavior: "auto" });
+    const currentPages = els.pages.querySelectorAll(".page");
+    currentPages.forEach((el) => {
+      if (!el.dataset.observed) {
+        pageObserver.observe(el);
+        el.dataset.observed = "1";
+      }
+    });
+    if (preserveScroll) {
+      const anchorAfter = els.pages.querySelector(
+        `.page[data-index="${anchorIndex}"]`
+      );
+      const topAfter = anchorAfter
+        ? anchorAfter.getBoundingClientRect().top
+        : null;
+      const nextScrollY =
+        typeof anchorTop === "number" && typeof topAfter === "number"
+          ? window.scrollY + topAfter - anchorTop
+          : scrollY;
+      window.scrollTo({
+        top: Math.max(0, nextScrollY),
+        left: 0,
+        behavior: "auto",
+      });
     }
   }
 

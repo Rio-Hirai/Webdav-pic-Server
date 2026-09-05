@@ -20,7 +20,7 @@ const sharp = require("sharp");
 const pLimit = require("./p-limit-compat");
 const {
   logger, // ロガー
-  MAGICK_CMD, // ImageMagickコマンド
+  getMagickCommand, // ImageMagickコマンド
   getSharpPixelLimit, // Sharpのピクセル制限
   getImageMode, // 画像モード
   getMaxConcurrency, // 最大並列数
@@ -56,12 +56,12 @@ const pipeline = promisify(stream.pipeline); // パイプライン
 const inFlightConversions = new Map(); // in-flight変換の管理（重複変換防止）
 
 // 初期並列数でpLimitを初期化
-let conversionLimit = pLimit(getMaxConcurrency());
+const conversionLimit = pLimit(getMaxConcurrency());
 
 // 並列数を再初期化する関数（設定変更時に呼び出し）
 function reinitializeConcurrency() {
   const newConcurrency = getMaxConcurrency();
-  conversionLimit = pLimit(newConcurrency);
+  conversionLimit.concurrency = newConcurrency;
   logger.info(`[並列制御再初期化] 最大並列数: ${newConcurrency}`);
 }
 
@@ -123,8 +123,13 @@ function teeReadable(source) {
     b.destroy(err);
   });
   const onDestGone = () => {
+    // 失敗して破棄された出力は drain を発火しない。残る出力を再開する。
+    if (a.destroyed) waitingA = false;
+    if (b.destroyed) waitingB = false;
     if (a.destroyed && b.destroyed && !source.destroyed) {
       source.destroy();
+    } else {
+      tryResume();
     }
   };
   a.once("close", onDestGone);
@@ -868,7 +873,7 @@ async function convertAndRespond({
 
         // 同一 PassThrough への pipeline 二重接続はしない（片方が終わるとソースが destroy される）
         const { a: cacheSide, b: resSide } = teeReadable(pass);
-        pipeline(cacheSide, writeStream).catch((e) => {
+        const cacheWrite = pipeline(cacheSide, writeStream).then(() => true).catch((e) => {
           // Premature closeエラーは頻発するため、ログレベルを調整
           if (e.message && e.message.includes("Premature close")) {
             logger.info(`[cache write pipeline] ${e.message}`);
@@ -876,6 +881,7 @@ async function convertAndRespond({
             logger.error(`[cache write pipeline error] ${e.message}`);
           }
           // キャッシュ書き込み失敗時はレスポンス継続
+          return false;
         }); // キャッシュ書き込み
         pipeline(resSide, res).catch((e) => {
           // Premature closeエラーは頻発するため、ログレベルを調整
@@ -892,38 +898,32 @@ async function convertAndRespond({
           // Sharp変換タイムアウトをクリア
           clearTimeout(sharpTimeout);
 
-          // 原子的キャッシュ更新処理（ファイルキャッシュ用）
-          if (wroteAny && tmpPath && cachePath) {
+          // 入力の end とディスク書き込み完了は別。成功したファイルだけ公開する。
+          const cacheWritten = await cacheWrite;
+          let cachePublished = false;
+          if (wroteAny && cacheWritten) {
             try {
-              await fs.promises.rename(tmpPath, cachePath).catch(async (e) => {
-                // 一時ファイルをキャッシュファイルにリネーム
-                logger.warn("[cache rename error async]", e); // リネーム失敗は警告ログを出力
-                // リネーム失敗時は一時ファイルを削除
-                try {
-                  await fs.promises.unlink(tmpPath).catch(() => {}); // 存在しない場合は無視
-                } catch (_) {}
-              });
+              await fs.promises.rename(tmpPath, cachePath);
+              cachePublished = true;
             } catch (e) {
-              logger.warn("[cache rename outer error]", e); // リネーム失敗は警告ログを出力
+              logger.warn("[cache rename error async]", e);
             }
-          } else if (tmpPath) {
-            // データが書き込まれていない場合は一時ファイルを削除
-            try {
-              await fs.promises.unlink(tmpPath).catch(() => {}); // 存在しない場合は無視
-            } catch (_) {}
+          }
+          if (!cachePublished) {
+            await fs.promises.unlink(tmpPath).catch(() => {});
           }
 
           // メモリキャッシュに保存（ファイルキャッシュの有無に関係なく実行）
           try {
             const folderPath = path.dirname(fullPath);
             let cacheData = null;
-            if (cachePath && fs.existsSync(cachePath)) {
+            if (cachePublished) {
               cacheData = await fs.promises.readFile(cachePath).catch(() => null);
-            } else if (memoryCacheBuffer.length > 0 && memoryCacheBufferSize > 0) {
+            } else if (memoryCacheBufferSize > 0 && memoryCacheBufferSize === responseSize) {
               cacheData = Buffer.concat(memoryCacheBuffer, memoryCacheBufferSize);
             }
 
-            if (cacheData) {
+            if (cacheData && cacheData.length === responseSize) {
               memoryCache.set(folderPath, conversionCacheKey, cacheData);
             }
           } catch (memCacheErr) {
@@ -939,7 +939,7 @@ async function convertAndRespond({
           logger.info(
             `[通信量] ${displayPath} - 送信: ${(responseSize / 1024).toFixed(1)} KB (元: ${(originalSizeForLog / 1024).toFixed(1)} KB, 圧縮率: ${originalSizeForLog > 0 ? ((1 - responseSize / originalSizeForLog) * 100).toFixed(1) : 0}%, 変換後)`
           );
-          res.end(); // レスポンスを終了
+          // レスポンスの終了は pipeline(resSide, res) に任せる。
           return resolve(); // 呼び出し元に完了を伝播
         });
       } else {
@@ -1222,7 +1222,7 @@ async function convertHeicWithImageMagick({
     // ImageMagickプロセス開始のログ（デバッグ用）
     const webpOptions = buildWebpOptions(quality, isFast);
     logger.info(
-      `[HEIC ImageMagick起動] コマンド: ${MAGICK_CMD} ${[
+      `[HEIC ImageMagick起動] コマンド: ${getMagickCommand()} ${[
         fullPath,
         ...resizeOpt,
         ...webpOptions,

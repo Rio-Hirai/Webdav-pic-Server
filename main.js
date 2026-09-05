@@ -19,7 +19,6 @@ const { LRUCache } = require("lru-cache"); // LRUキャッシュ実装 - メモ�
 const config = require("./.core/config");
 const {
   logger,
-  MAGICK_CMD,
   getDynamicConfig,
   loadConfig,
   getCompressionEnabled,

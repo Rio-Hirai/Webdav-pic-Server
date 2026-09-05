@@ -8,7 +8,7 @@ const { promisify } = require("util");
 const { spawn } = require("child_process");
 const {
   logger,
-  MAGICK_CMD,
+  getMagickCommand,
   getImageMode,
   getWebpEffort,
   getWebpEffortFast,
@@ -105,7 +105,7 @@ async function buildResizeOptions(Photo_Size, isFast, fullPath = null) {
     }
 
     try {
-      const identifyCmd = spawn(MAGICK_CMD, [
+      const identifyCmd = spawn(getMagickCommand(), [
         "identify",
         "-format",
         "%wx%h",
@@ -208,7 +208,7 @@ async function spawnImageMagick({
     magickArgs = [...magickArgs, "-quality", `${quality}`, "webp:-"];
   }
 
-  const magick = spawn(MAGICK_CMD, magickArgs);
+  const magick = spawn(getMagickCommand(), magickArgs);
 
   return { magick, resizeOpt };
 }

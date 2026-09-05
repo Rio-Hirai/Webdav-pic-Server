@@ -1,14 +1,17 @@
-function pLimit(concurrency) {
+function validateConcurrency(concurrency) {
   if (!Number.isInteger(concurrency) || concurrency < 1) {
     throw new TypeError("Expected concurrency to be a positive integer");
   }
+}
+
+function pLimit(concurrency) {
+  validateConcurrency(concurrency);
 
   const queue = [];
   let activeCount = 0;
 
-  const next = () => {
-    activeCount--;
-    if (queue.length > 0) {
+  const drain = () => {
+    while (activeCount < concurrency && queue.length > 0) {
       queue.shift()();
     }
   };
@@ -20,25 +23,31 @@ function pLimit(concurrency) {
     } catch (error) {
       resolve(Promise.reject(error));
     } finally {
-      next();
+      activeCount--;
+      drain();
     }
   };
 
   const enqueue = (fn, resolve, args) => {
     queue.push(run.bind(undefined, fn, resolve, args));
-    if (activeCount < concurrency && queue.length > 0) {
-      queue.shift()();
-    }
+    drain();
   };
 
-  return (fn, ...args) =>
+  const limit = (fn, ...args) =>
     new Promise((resolve) => {
-      if (activeCount < concurrency) {
-        run(fn, resolve, args);
-      } else {
-        enqueue(fn, resolve, args);
-      }
+      enqueue(fn, resolve, args);
     });
+
+  Object.defineProperty(limit, "concurrency", {
+    get: () => concurrency,
+    set(value) {
+      validateConcurrency(value);
+      concurrency = value;
+      // 引き下げ時は既存処理が減るまで待ち、引き上げ時は空いた枠を即時利用する。
+      drain();
+    },
+  });
+  return limit;
 }
 
 module.exports = pLimit;

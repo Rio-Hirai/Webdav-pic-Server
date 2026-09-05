@@ -2,11 +2,14 @@ const image = require("../.core/image");
 const sharp = require("sharp");
 const fs = require("fs");
 const { spawn } = require("child_process");
+const { PassThrough, Writable } = require("stream");
+const { EventEmitter } = require("events");
 
 // 依存関係のモック
 jest.mock("sharp");
 jest.mock("fs");
 jest.mock("child_process");
+jest.mock("../.core/stats", () => ({ recordImageTransfer: jest.fn() }));
 jest.mock("../.core/config", () => ({
   logger: {
     info: jest.fn(),
@@ -15,12 +18,13 @@ jest.mock("../.core/config", () => ({
   },
   getSharpPixelLimit: () => 1000,
   getImageMode: () => 2,
-  getMaxConcurrency: () => 1,
+  getMaxConcurrency: jest.fn(() => 1),
   getWebpEffort: () => 4,
   getWebpEffortFast: () => 1,
   getWebpPreset: () => "default",
   getWebpReductionEffort: () => 0,
-  MAGICK_CMD: "magick",
+  getDynamicConfig: (_key, defaultValue) => defaultValue,
+  getMagickCommand: () => "magick",
 }));
 
 describe("Image Conversion (画像変換)", () => {
@@ -30,25 +34,19 @@ describe("Image Conversion (画像変換)", () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
-    mockRes = {
-      writeHead: jest.fn(),
-      end: jest.fn(),
-      setHeader: jest.fn(),
-      on: jest.fn(),
-      once: jest.fn(),
-      headersSent: false,
-    };
+    mockRes = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
+    mockRes.setMaxListeners(20); // HTTPハンドラと同じリスナー上限
+    mockRes.headersSent = false;
+    mockRes.writeHead = jest.fn(() => { mockRes.headersSent = true; });
+    mockRes.setHeader = jest.fn();
 
     // Sharpモックチェーンのセットアップ
-    mockSharpInstance = {
+    mockSharpInstance = Object.assign(new PassThrough(), {
       rotate: jest.fn().mockReturnThis(),
       resize: jest.fn().mockReturnThis(),
       webp: jest.fn().mockReturnThis(),
       metadata: jest.fn().mockResolvedValue({ width: 1000, height: 800 }),
-      pipe: jest.fn().mockReturnThis(), // pipeは宛先またはストリームを返す
-      on: jest.fn(),
-      destroy: jest.fn(),
-    };
+    });
     sharp.mockReturnValue(mockSharpInstance);
 
     fs.createReadStream = jest.fn().mockReturnValue({
@@ -86,26 +84,18 @@ describe("Image Conversion (画像変換)", () => {
         quality: 80,
       })
     );
+    mockSharpInstance.end(Buffer.from("converted-webp"));
+    await promise;
+    expect(mockRes.writableEnded).toBe(true);
   });
 
   test("sharpエラー時にImageMagickへフォールバックすること", async () => {
-    // sharpエラーをシミュレート
-    mockSharpInstance.on.mockImplementation((event, callback) => {
-      if (event === "error") {
-        callback(new Error("Sharp failed"));
-      }
-    });
-
     // ImageMagick用のspawnモック
-    const mockStdout = {
-      on: jest.fn(),
-      pipe: jest.fn(),
-    };
-    const mockChildProcess = {
+    const mockStdout = new PassThrough();
+    const mockChildProcess = Object.assign(new EventEmitter(), {
       stdout: mockStdout,
-      on: jest.fn(),
       kill: jest.fn(),
-    };
+    });
     spawn.mockReturnValue(mockChildProcess);
 
     const params = {
@@ -113,19 +103,20 @@ describe("Image Conversion (画像変換)", () => {
       displayPath: "/bad_image.jpg",
       cachePath: null,
       quality: 80,
-      Photo_Size: 500,
+      Photo_Size: null,
       res: mockRes,
       originalSize: 2048,
     };
 
-    image.convertAndRespond(params);
-
-    // コールバック経由でエラーをシミュレートするため、少し待つか手動でトリガーする必要がある
-    // 実装は同期的に 'error' リスナーをアタッチする
-
-    // spawnが呼び出されたことを確認（エラーハンドラがトリガーしたと仮定）
-    // 注: 完全なストリームモックなしでこれをテストするのは難しい
-    // しかし、エラーハンドラロジックが存在するかは確認できる
+    const promise = image.convertAndRespond(params);
+    mockSharpInstance.emit("error", new Error("Sharp failed"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(spawn).toHaveBeenCalledWith("magick", [
+      "/test/bad_image.jpg", "-quality", "80", "webp:-",
+    ]);
+    mockStdout.end(Buffer.from("fallback-webp"));
+    await promise;
+    expect(mockRes.writableEnded).toBe(true);
   });
 
   /**
@@ -185,6 +176,50 @@ describe("Image Conversion (画像変換)", () => {
 
   test("runWithConversionLimit は渡した関数の戻り値を返すこと", async () => {
     await expect(image.runWithConversionLimit(async () => 7)).resolves.toBe(7);
+  });
+
+  test("reinitializeConcurrency は旧処理が残っている間に別の枠を作らないこと", async () => {
+    const { getMaxConcurrency } = require("../.core/config");
+    getMaxConcurrency.mockReturnValue(2);
+    image.reinitializeConcurrency();
+    const releases = [];
+    let started = 0;
+    const work = () => new Promise((resolve) => {
+      started++;
+      releases.push(resolve);
+    });
+    const first = image.runWithConversionLimit(work);
+    const second = image.runWithConversionLimit(work);
+    getMaxConcurrency.mockReturnValue(1);
+    image.reinitializeConcurrency();
+    const third = image.runWithConversionLimit(() => { started++; });
+    try {
+      expect(started).toBe(2);
+      releases[0]();
+      await first;
+      expect(started).toBe(2);
+      releases[1]();
+      await Promise.all([second, third]);
+      expect(started).toBe(3);
+    } finally {
+      releases.forEach((release) => release());
+      await Promise.allSettled([first, second, third]);
+    }
+  });
+
+  test("teeReadable は背圧中のキャッシュ出力が破棄されてもレスポンスを完送すること", async () => {
+    const { Readable } = require("stream");
+    const chunks = [Buffer.alloc(256 * 1024, 1), Buffer.alloc(256 * 1024, 2)];
+    const source = Readable.from(chunks);
+    const { a, b } = image.teeReadable(source);
+    b.once("data", () => setImmediate(() => a.destroy()));
+    const received = [];
+    await new Promise((resolve, reject) => {
+      b.on("data", (chunk) => received.push(chunk));
+      b.once("end", resolve);
+      b.once("error", reject);
+    });
+    expect(Buffer.concat(received)).toEqual(Buffer.concat(chunks));
   });
 
   afterAll(() => {

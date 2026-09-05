@@ -105,13 +105,14 @@ const GZIP_OPTIONS = { level: 5, memLevel: 8, windowBits: 15 };
 function isNotModified(req, headers) {
   const etag = headers.ETag || headers.Etag;
   const ifNoneMatch = req.headers["if-none-match"];
-  if (etag && ifNoneMatch) {
+  if (ifNoneMatch !== undefined) {
     const expected = normalizeETag(etag);
     const matches = String(ifNoneMatch)
       .split(",")
       .map((value) => normalizeETag(value.trim()))
-      .some((value) => value === "*" || value === expected);
-    if (matches) return true;
+      .some((value) => value === "*" || (Boolean(etag) && value === expected));
+    // If-None-Match があれば日時条件を評価しない（不一致でも優先する）。
+    return matches;
   }
 
   const lastModified = headers["Last-Modified"];
@@ -173,6 +174,21 @@ function handleConditionalAndRange(req, res, headers, size) {
   if (isNotModified(req, headers)) {
     sendNotModified(res, headers);
     return { handled: true };
+  }
+
+  const ifRange = req.headers["if-range"];
+  if (req.headers.range && ifRange !== undefined) {
+    const validator = String(ifRange).trim();
+    const etag = headers.ETag || headers.Etag;
+    let matches;
+    if (validator.startsWith('"') || validator.startsWith("W/")) {
+      // If-Range は強い ETag の完全一致のみ認める。
+      matches = validator.startsWith('"') && validator === etag;
+    } else {
+      const date = Date.parse(validator);
+      matches = Number.isFinite(date) && date === Date.parse(headers["Last-Modified"]);
+    }
+    if (!matches) return { handled: false, range: null };
   }
 
   const range = parseRange(req.headers.range, size);
@@ -1637,8 +1653,6 @@ function startWebDAV(activeCacheDir) {
                 const originalEnd = res.end; // レスポンスのendメソッド
 
                 let responseData = []; // レスポンスデータ
-                let pendingStatusCode = 200;
-                let pendingStatusMessage;
                 let pendingHeaders = {};
 
                 const getHeaderValue = (headers, name) => {
@@ -1651,17 +1665,18 @@ function startWebDAV(activeCacheDir) {
 
                 const writePendingHead = (headers = {}) => {
                   const mergedHeaders = { ...pendingHeaders, ...headers };
-                  if (pendingStatusMessage !== undefined) {
+                  // webdav-server は writeHead を呼ばず statusCode を設定する。
+                  if (res.statusMessage !== undefined) {
                     return originalWriteHead.call(
                       res,
-                      pendingStatusCode,
-                      pendingStatusMessage,
+                      res.statusCode,
+                      res.statusMessage,
                       mergedHeaders
                     );
                   }
                   return originalWriteHead.call(
                     res,
-                    pendingStatusCode,
+                    res.statusCode,
                     mergedHeaders
                   );
                 };
@@ -1673,8 +1688,8 @@ function startWebDAV(activeCacheDir) {
                     statusMessage = undefined;
                   }
                   headers = headers || {}; // ヘッダーを空のオブジェクトに設定
-                  pendingStatusCode = statusCode || 200;
-                  pendingStatusMessage = statusMessage;
+                  this.statusCode = statusCode;
+                  if (statusMessage !== undefined) this.statusMessage = statusMessage;
                   pendingHeaders = { ...pendingHeaders, ...headers };
 
                   // Content-Typeを確認（画像ファイルは除外）

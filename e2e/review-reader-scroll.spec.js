@@ -40,10 +40,10 @@ async function loaded(page, index) {
   )).toBe(true);
 }
 
-async function scrollAndCheck(page, index, total = 120) {
+async function scrollAndCheck(page, index, total = 120, axis = "vertical") {
   // 切替前の DOM を保持し、表示範囲更新で画像が再生成されないことを確認。
   await expect(page.locator(`.page[data-index="${index}"]`)).toHaveCount(1);
-  await page.evaluate((i) => {
+  await page.evaluate(({ i, axis: scrollAxis }) => {
     const figure = document.querySelector(`.page[data-index="${i}"]`);
     window.scrollProbe?.observer.disconnect();
     const probe = { figure, img: figure.querySelector("img"), detached: false };
@@ -54,25 +54,65 @@ async function scrollAndCheck(page, index, total = 120) {
     });
     probe.observer.observe(document.getElementById("pages"), { childList: true });
     window.scrollProbe = probe;
-    const bar = document.getElementById("readerBar").offsetHeight;
-    window.scrollTo(0, figure.getBoundingClientRect().top + window.scrollY - bar + 2);
-  }, index);
+    if (scrollAxis === "horizontal") {
+      const stage = document.getElementById("readerStage");
+      const sl0 = stage.scrollLeft;
+      const x0 = figure.getBoundingClientRect().left;
+      stage.scrollLeft = sl0 + 16;
+      const sign = figure.getBoundingClientRect().left - x0 >= 0 ? 1 : -1;
+      stage.scrollLeft = sl0;
+      // 右端揃えのあと、縦テストと同じく読み方向へ 2px 越える（右開きでは左へ）
+      const want =
+        stage.getBoundingClientRect().right -
+        2 -
+        figure.getBoundingClientRect().right;
+      stage.scrollLeft = sl0 + sign * want;
+    } else {
+      const bar = document.getElementById("readerBar").offsetHeight;
+      window.scrollTo(0, figure.getBoundingClientRect().top + window.scrollY - bar + 2);
+    }
+  }, { i: index, axis });
   await expect(page.locator("#readerProgress")).toHaveText(`${index + 1} / ${total}`);
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  const result = await page.evaluate((i) => {
+  const result = await page.evaluate(({ i, axis: scrollAxis }) => {
     const figure = document.querySelector(`.page[data-index="${i}"]`);
     const probe = window.scrollProbe;
+    let offset = null;
+    if (figure) {
+      if (scrollAxis === "horizontal") {
+        const stage = document.getElementById("readerStage");
+        offset =
+          figure.getBoundingClientRect().right - stage.getBoundingClientRect().right;
+      } else {
+        offset =
+          figure.getBoundingClientRect().top -
+          document.getElementById("readerBar").offsetHeight;
+      }
+    }
     return {
       sameFigure: figure === probe.figure && probe.figure.isConnected,
       sameImage: !probe.img || figure?.querySelector("img") === probe.img,
-      offset: figure ? figure.getBoundingClientRect().top - document.getElementById("readerBar").offsetHeight : null,
+      offset,
       count: document.querySelectorAll(".page").length,
     };
-  }, index);
+  }, { i: index, axis });
   expect(result.sameFigure, `page ${index}: figure must remain attached`).toBe(true);
   expect(result.sameImage, `page ${index}: decoded image must be retained`).toBe(true);
   // 未読画像が到着する前のウィンドウ更新でも、アンカー位置を保つ。
-  expect(Math.abs(result.offset + 2), `page ${index}: viewport anchor`).toBeLessThan(3);
+  if (axis === "horizontal") {
+    await expect.poll(() => page.evaluate((i) => {
+      const figure = document.querySelector(`.page[data-index="${i}"]`);
+      const stage = document.getElementById("readerStage");
+      if (!figure || !stage) return 9999;
+      return Math.abs(
+        figure.getBoundingClientRect().right -
+          stage.getBoundingClientRect().right +
+          2
+      );
+    }, index)).toBeLessThan(3);
+  } else {
+    expect(Math.abs(result.offset + 2), `page ${index}: viewport anchor`).toBeLessThan(3);
+  }
   expect(result.count).toBeLessThanOrEqual(total > 80 ? 33 : total);
   await loaded(page, index);
   expect(await page.evaluate(() => {
@@ -125,3 +165,86 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 
     }
   });
 }
+
+test("既定は縦スクロールで、横に切り替えてキー送りできる", async ({ page }) => {
+  await mockReview(page);
+  await page.goto("/review#mode=read&path=fixture&i=0");
+  await loaded(page, 1);
+  await expect(page.locator("body")).not.toHaveClass(/is-reader-horizontal/);
+  await expect(page.locator("#btnScrollAxis")).toBeVisible();
+  await page.locator("#btnScrollAxis").click();
+  await expect(page.locator("body")).toHaveClass(/is-reader-horizontal/);
+  await expect.poll(() => page.evaluate(() => {
+    const stage = document.getElementById("readerStage");
+    const a = document.querySelector('.page[data-index="0"]');
+    const b = document.querySelector('.page[data-index="1"]');
+    if (!stage || !a || !b) return false;
+    return stage.scrollWidth > stage.clientWidth &&
+      a.getBoundingClientRect().left > b.getBoundingClientRect().right - 2 &&
+      Math.abs(a.getBoundingClientRect().width - stage.clientWidth) < 2 &&
+      Math.abs(b.getBoundingClientRect().width - stage.clientWidth) < 2;
+  })).toBe(true);
+  await page.keyboard.press("ArrowLeft");
+  await expect(page.locator("#readerProgress")).toHaveText("2 / 120");
+  await loaded(page, 1);
+  await expect.poll(() => page.locator('.page[data-index="1"]').evaluate((el) => {
+    const stage = document.getElementById("readerStage");
+    return Math.abs(el.getBoundingClientRect().right - stage.getBoundingClientRect().right);
+  })).toBeLessThan(3);
+  await page.keyboard.press("ArrowRight");
+  await expect(page.locator("#readerProgress")).toHaveText("1 / 120");
+});
+
+test("横スクロール選択は再読込後も残る", async ({ page }) => {
+  await mockReview(page);
+  await page.addInitScript(() => localStorage.setItem("review.scrollAxis", "horizontal"));
+  await page.goto("/review#mode=read&path=fixture&i=0");
+  await loaded(page, 1);
+  await expect(page.locator("body")).toHaveClass(/is-reader-horizontal/);
+  await expect(page.locator("#btnScrollAxis")).toHaveAttribute("aria-pressed", "true");
+});
+
+test.describe("reader horizontal phone 390px", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+  test("横読みの1ページ幅は画面幅に収まる", async ({ page }) => {
+    await mockReview(page);
+    await page.addInitScript(() => localStorage.setItem("review.scrollAxis", "horizontal"));
+    await page.goto("/review#mode=read&path=fixture&i=0");
+    await loaded(page, 0);
+    await expect.poll(() => page.evaluate(() => {
+      const stage = document.getElementById("readerStage");
+      const fig = document.querySelector('.page[data-index="0"]');
+      const img = fig && fig.querySelector("img");
+      if (!stage || !fig || !img || !img.complete) return 9999;
+      const sr = stage.getBoundingClientRect();
+      const fr = fig.getBoundingClientRect();
+      const ir = img.getBoundingClientRect();
+      const widthErr = Math.abs(fr.width - stage.clientWidth);
+      const imgOverflow = Math.max(0, ir.width - sr.width - 1, ir.height - sr.height - 1);
+      return widthErr + imgOverflow;
+    })).toBeLessThan(3);
+  });
+});
+
+test.describe("reader horizontal scroll 1280px", () => {
+  test.use({ viewport: { width: 1280, height: 900 } });
+  test("横方向の仮想化前進・後退で表示中の画像を保持する", async ({ page }) => {
+    await mockReview(page);
+    await page.addInitScript(() => localStorage.setItem("review.scrollAxis", "horizontal"));
+    await page.goto("/review#mode=read&path=fixture&i=0");
+    await loaded(page, 1);
+    await expect.poll(() => page.evaluate(() => {
+      const stage = document.getElementById("readerStage");
+      const fig = document.querySelector('.page[data-index="0"]');
+      if (!stage || !fig || stage.clientWidth < 400) return 9999;
+      return Math.abs(
+        fig.getBoundingClientRect().right - stage.getBoundingClientRect().right
+      );
+    })).toBeLessThan(8);
+    const forward = Array.from({ length: 24 }, (_, i) => i + 1);
+    const backward = Array.from({ length: 24 }, (_, i) => 23 - i);
+    for (const index of [...forward, ...backward]) {
+      await scrollAndCheck(page, index, 120, "horizontal");
+    }
+  });
+});

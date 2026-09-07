@@ -110,6 +110,16 @@
   }
 
   /**
+   * リーダーの読み方向。未設定・不正値は縦（既存の既定）。
+   * 横はページを右開き（先頭が右、次は左）で #readerStage を横スクロールする。
+   * @param {unknown} value localStorage の review.scrollAxis
+   * @returns {"vertical"|"horizontal"}
+   */
+  function normalizeReaderScrollAxis(value) {
+    return value === "horizontal" ? "horizontal" : "vertical";
+  }
+
+  /**
    * リーダー hash。i は画像カードから開くページ（0 始まり）。無いときは null＝保存進捗を使う。
    * @param {string} raw location.hash
    * @returns {{ mode: "browse"|"read", path: string, pageIndex: number|null }}
@@ -256,6 +266,7 @@
     sumHeights,
     parseReviewHash,
     buildReviewHash,
+    normalizeReaderScrollAxis,
     truncationNotice,
     browseUiContract,
     createProgressStore,

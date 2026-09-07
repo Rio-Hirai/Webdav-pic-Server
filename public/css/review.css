@@ -1,6 +1,7 @@
 /**
  * 作品プレビュー画面スタイル
  * 既定は縦スクロール読書。横は body.is-reader-horizontal でリーダー内だけ切替。
+ * ページ合わせは既定で横幅。縦幅は body.is-reader-fit-height。
  * 設定画面とは別デザイン（閲覧専用）。
  */
 
@@ -473,6 +474,117 @@ body.is-reading .loading-overlay-card {
   padding: 0;
 }
 
+.reader-settings-btn {
+  flex-shrink: 0;
+  min-height: 2.35rem;
+  padding: 0 0.5rem;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+html:has(#readerSettingsDialog[open]) {
+  overflow: hidden;
+}
+
+.reader-settings-dialog {
+  box-sizing: border-box;
+  width: min(24rem, calc(100vw - 1rem));
+  max-width: calc(100vw - 1rem);
+  max-height: calc(100dvh - 1rem);
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid rgba(243, 239, 232, 0.2);
+  border-radius: var(--radius);
+  background: #1c1917;
+  color: #f3efe8;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+}
+
+.reader-settings-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(2px);
+}
+
+.reader-settings-panel {
+  display: grid;
+  gap: 0.9rem;
+  min-width: 0;
+  padding: 1rem;
+}
+
+.reader-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.reader-settings-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.reader-settings-head .icon-btn {
+  flex: 0 0 auto;
+  min-height: 2.2rem;
+  min-width: 2.2rem;
+  padding: 0;
+}
+
+.reader-settings-dialog .btn.ghost {
+  color: #f3efe8;
+  border-color: rgba(243, 239, 232, 0.2);
+}
+
+.reader-settings-dialog fieldset {
+  display: grid;
+  gap: 0.55rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0.7rem 0.8rem 0.8rem;
+  border: 1px solid rgba(243, 239, 232, 0.18);
+  border-radius: 10px;
+}
+
+.reader-settings-dialog legend {
+  padding: 0 0.3rem;
+  color: rgba(243, 239, 232, 0.78);
+  font-size: 0.82rem;
+}
+
+.reader-settings-dialog label {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  min-width: 0;
+  min-height: 2.35rem;
+  padding: 0.35rem 0;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.reader-settings-dialog input[type="radio"] {
+  flex: 0 0 auto;
+  margin: 0.2rem 0 0;
+}
+
+.reader-settings-dialog fieldset:disabled {
+  opacity: 0.55;
+}
+
+.reader-settings-dialog fieldset:disabled label {
+  cursor: default;
+}
+
+.reader-settings-note {
+  margin: 0.1rem 0 0;
+  color: rgba(243, 239, 232, 0.62);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
 .reader-title {
   flex: 1;
   min-width: 0;
@@ -568,7 +680,8 @@ body.is-reading .loading-overlay-card {
 /**
  * 横スクロール読書（右開き）。
  * window ではなく #readerStage がスクロール根。先頭は右、次ページは左（direction: rtl）。
- * 1ページの幅はステージ幅（画面幅）。画像は contain で画面内に収める。
+ * 1ページの幅は既定でステージ幅（横幅合わせ）。is-reader-fit-height で縦幅合わせ。
+ * 画像は contain で画面内に収める（横幅合わせ時）。
  * j / Space は次ページのまま。矢印だけ視覚方向に合わせ、左＝次・右＝前。
  */
 html:has(body.is-reading.is-reader-horizontal) {
@@ -622,6 +735,10 @@ body.is-reading.is-reader-horizontal .reader-stage {
   container-type: inline-size;
 }
 
+body.is-reading.is-reader-horizontal.is-reader-ltr .reader-stage {
+  direction: ltr;
+}
+
 body.is-reading.is-reader-horizontal .pages {
   display: flex;
   flex-direction: row;
@@ -637,6 +754,10 @@ body.is-reading.is-reader-horizontal .pages {
   gap: 0;
 }
 
+body.is-reading.is-reader-horizontal.is-reader-ltr .pages {
+  direction: ltr;
+}
+
 body.is-reading.is-reader-horizontal .page-spacer {
   width: 0;
   height: auto;
@@ -644,24 +765,27 @@ body.is-reading.is-reader-horizontal .page-spacer {
 }
 
 body.is-reading.is-reader-horizontal .page {
-  /* 1ページ＝ステージ幅。高さ優先だと縦長ページが画面幅を超える（スマホで見切れ） */
   box-sizing: border-box;
+  height: 100%;
+  display: flex;
+  background: #0c0b0a;
+  /* 親の rtl は並び専用。ページ内の画像・代替テキストは LTR のまま */
+  direction: ltr;
+}
+
+/* 横幅合わせ: 1ページ＝ステージ幅。画像は枠内 contain */
+body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page {
   flex: 0 0 100vw;
   width: 100vw;
   max-width: 100vw;
   flex: 0 0 100cqw;
   width: 100cqw;
   max-width: 100cqw;
-  height: 100%;
-  display: flex;
   align-items: center;
   justify-content: center;
-  background: #0c0b0a;
-  /* 親の rtl は並び専用。ページ内の画像・代替テキストは LTR のまま */
-  direction: ltr;
 }
 
-body.is-reading.is-reader-horizontal .page-slot {
+body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot {
   width: 100%;
   height: 100%;
   max-width: 100%;
@@ -674,11 +798,11 @@ body.is-reading.is-reader-horizontal .page-slot {
   justify-content: center;
 }
 
-body.is-reading.is-reader-horizontal .page-slot.is-loaded {
+body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot.is-loaded {
   aspect-ratio: auto;
 }
 
-body.is-reading.is-reader-horizontal .page-slot img {
+body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot img {
   width: auto;
   height: auto;
   max-width: 100%;
@@ -687,15 +811,95 @@ body.is-reading.is-reader-horizontal .page-slot img {
   object-position: center;
 }
 
-body.is-reading.is-reader-horizontal .page-slot.error {
+body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot.error {
   min-height: 0;
   min-width: 0;
   width: 100%;
   height: 100%;
 }
 
+/*
+ * 横読み・縦幅合わせ: ページ枠を画像幅に縮める。
+ * 100cqw のままだと画像左右に余白が残り、前後ページとの隙間に見える。
+ */
+body.is-reading.is-reader-horizontal.is-reader-fit-height .pages {
+  gap: 0;
+}
+
+body.is-reading.is-reader-horizontal.is-reader-fit-height .page {
+  flex: 0 0 auto;
+  width: max-content;
+  max-width: none;
+  min-width: 0;
+  align-items: stretch;
+  justify-content: flex-start;
+}
+
+body.is-reading.is-reader-horizontal.is-reader-fit-height .page-slot {
+  width: max-content;
+  height: 100%;
+  max-width: none;
+  max-height: 100%;
+  aspect-ratio: auto;
+  min-width: 0;
+  min-height: 0;
+  display: block;
+}
+
+body.is-reading.is-reader-horizontal.is-reader-fit-height .page-slot.is-loaded {
+  aspect-ratio: auto;
+}
+
+body.is-reading.is-reader-horizontal.is-reader-fit-height .page-slot img {
+  display: block;
+  width: auto;
+  height: 100%;
+  max-width: none;
+  max-height: 100%;
+}
+
+body.is-reading.is-reader-horizontal.is-reader-fit-height .page-slot.error {
+  min-width: 20vw;
+  width: auto;
+}
+
+/*
+ * 縦読み・縦幅合わせ: ページ同士の gap を無くし、枠を画像高さに合わせる。
+ */
+body.is-reading.is-reader-fit-height:not(.is-reader-horizontal) .pages {
+  gap: 0;
+}
+
+body.is-reading.is-reader-fit-height:not(.is-reader-horizontal) .page {
+  display: flex;
+  justify-content: center;
+  margin: 0;
+}
+
+body.is-reading.is-reader-fit-height:not(.is-reader-horizontal) .page-slot {
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: var(--reader-fit-height, 80dvh);
+  aspect-ratio: auto;
+}
+
+body.is-reading.is-reader-fit-height:not(.is-reader-horizontal) .page-slot.is-loaded {
+  aspect-ratio: auto;
+}
+
+body.is-reading.is-reader-fit-height:not(.is-reader-horizontal) .page-slot img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--reader-fit-height, 80dvh);
+  object-fit: contain;
+}
+
 body.is-reading.is-reader-horizontal .reader-end:not([hidden]) {
   flex: 0 0 auto;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;

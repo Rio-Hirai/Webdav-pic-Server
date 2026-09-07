@@ -18,6 +18,7 @@
   <body>
     <!--
       ブラウザ向け閲覧。既定は縦スクロール、リーダー内で横スクロールにも切替可能。
+      ページは横幅合わせが既定。縦幅合わせにも切替可能（review.pageFit）。
       画像は既存 WebDAV GET（WebP 変換）を img src で利用する。
       品質・サイズはサーバー設定（DEFAULT_QUALITY / PHOTO_SIZE）に任せる（?q= は付けない）。
       /review は一覧 UI のみ担当し、サーバー本体の配信経路は変更しない。
@@ -99,20 +100,13 @@
           </button>
           <span class="reader-title" id="readerTitle"></span>
           <span class="reader-progress" id="readerProgress">0 / 0</span>
-          <!--
-            縦/横の切替。押した先の方向を title に出す。
-            選択は localStorage（review.scrollAxis）。hash には載せない。
-          -->
           <button
             type="button"
-            class="btn ghost icon-btn"
-            id="btnScrollAxis"
-            title="横スクロールに切替"
-            aria-label="横スクロールに切替"
-            aria-pressed="false"
-          >
-            <span class="icon-glyph" aria-hidden="true">↔</span>
-          </button>
+            class="btn ghost reader-settings-btn"
+            id="btnReaderSettings"
+            title="表示設定"
+            aria-label="表示設定"
+          >表示設定</button>
         </div>
         <p class="reader-truncate" id="readerTruncate" hidden></p>
         <!--
@@ -123,6 +117,60 @@
           <div class="pages" id="pages"></div>
           <p class="reader-end" id="readerEnd" hidden>おわり</p>
         </div>
+        <dialog
+          id="readerSettingsDialog"
+          class="reader-settings-dialog"
+          aria-labelledby="readerSettingsTitle"
+        >
+          <div class="reader-settings-panel">
+            <div class="reader-settings-head">
+              <h2 id="readerSettingsTitle">表示設定</h2>
+              <button
+                type="button"
+                class="btn ghost icon-btn"
+                id="btnCloseReaderSettings"
+                title="閉じる"
+                aria-label="閉じる"
+              >×</button>
+            </div>
+            <fieldset>
+              <legend>読み方向</legend>
+              <label
+                ><input type="radio" name="readerScrollAxis" value="vertical" />
+                縦読み</label
+              >
+              <label
+                ><input type="radio" name="readerScrollAxis" value="horizontal" />
+                横読み</label
+              >
+            </fieldset>
+            <fieldset>
+              <legend>ページ合わせ</legend>
+              <label
+                ><input type="radio" name="readerPageFit" value="width" />
+                横幅合わせ</label
+              >
+              <label
+                ><input type="radio" name="readerPageFit" value="height" />
+                縦幅合わせ</label
+              >
+            </fieldset>
+            <fieldset id="readerDirectionGroup" disabled>
+              <legend>開き方向</legend>
+              <label
+                ><input type="radio" name="readerDirection" value="rtl" />
+                右開き（次ページは左）</label
+              >
+              <label
+                ><input type="radio" name="readerDirection" value="ltr" />
+                左開き（次ページは右）</label
+              >
+              <p class="reader-settings-note">
+                横読みのときに変更できます。
+              </p>
+            </fieldset>
+          </div>
+        </dialog>
       </section>
     </main>
 

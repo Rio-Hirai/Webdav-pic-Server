@@ -120,6 +120,15 @@
   }
 
   /**
+   * ページの合わせ軸。未設定・不正値は横幅（1ページが画面幅に収まる既定）。
+   * @param {unknown} value localStorage の review.pageFit
+   * @returns {"width"|"height"}
+   */
+  function normalizeReaderPageFit(value) {
+    return value === "height" ? "height" : "width";
+  }
+
+  /**
    * リーダー hash。i は画像カードから開くページ（0 始まり）。無いときは null＝保存進捗を使う。
    * @param {string} raw location.hash
    * @returns {{ mode: "browse"|"read", path: string, pageIndex: number|null }}
@@ -267,6 +276,7 @@
     parseReviewHash,
     buildReviewHash,
     normalizeReaderScrollAxis,
+    normalizeReaderPageFit,
     truncationNotice,
     browseUiContract,
     createProgressStore,

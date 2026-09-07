@@ -1,0 +1,419 @@
+const { setReaderOption, togglePageFit } = require('./helpers/reader-settings');
+const { test, expect } = require('@playwright/test');
+const path = require('path');
+const sharp = require('sharp');
+
+// 実サーバー・実作品を変更せず、読み込み順と縦横比を制御する。
+async function mockReader(page, { total = 120, axis = 'horizontal', fit = 'height', direction = 'rtl', delayed = [], portraitHeight = 2400 } = {}) {
+  const assets = {
+    '/review': 'public/review.html',
+    '/review/js/review.js': 'public/js/review.js',
+    '/review/js/review-load-queue.js': 'public/js/review-load-queue.js',
+    '/review/css/review.css': 'public/css/review.css',
+  };
+  const portrait = await sharp({ create: { width: 1600, height: portraitHeight, channels: 3, background: '#819baa' } }).png().toBuffer();
+  const landscape = await sharp({ create: { width: 1600, height: 1200, channels: 3, background: '#aab981' } }).png().toBuffer();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const pending = new Set(delayed);
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (assets[url.pathname]) return route.fulfill({ path: path.join(__dirname, '..', assets[url.pathname]) });
+    if (url.pathname === '/review/api/browse') return route.fulfill({ json: {
+      path: 'fit-fixture', name: '合わせ方検証', parent: '', dirs: [], readable: true,
+      imageCount: total, images: Array.from({ length: total }, (_, i) => ({ name: `${i}.png`, url: `/fit-fixture/${i}.png` })),
+    } });
+    const match = url.pathname.match(/^\/fit-fixture\/(\d+)\.png$/);
+    if (match) {
+      const index = Number(match[1]);
+      if (pending.has(index)) await gate;
+      return route.fulfill({ contentType: 'image/png', body: index === 0 ? landscape : portrait });
+    }
+    return route.fulfill({ status: 404, body: '' });
+  });
+  await page.addInitScript(({ axis, fit, direction }) => {
+    if (localStorage.getItem('review.scrollAxis') === null) localStorage.setItem('review.scrollAxis', axis);
+    if (localStorage.getItem('review.pageFit') === null) localStorage.setItem('review.pageFit', fit);
+    if (localStorage.getItem('review.readingDirection') === null) localStorage.setItem('review.readingDirection', direction);
+  }, { axis, fit, direction });
+  return { release };
+}
+
+async function loaded(page, index) {
+  await expect.poll(() => page.locator(`.page[data-index="${index}"] img`).evaluateAll(
+    imgs => imgs.length === 1 && imgs[0].complete && imgs[0].naturalWidth > 0
+  )).toBe(true);
+}
+
+async function rightOffset(page, index) {
+  return page.locator(`.page[data-index="${index}"]`).evaluate(el => {
+    const stage = document.getElementById('readerStage');
+    const edge = getComputedStyle(stage).direction === 'rtl' ? 'right' : 'left';
+    return el.getBoundingClientRect()[edge] - stage.getBoundingClientRect()[edge];
+  });
+}
+
+test.use({ viewport: { width: 1280, height: 900 }, launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } });
+
+for (const direction of ['rtl', 'ltr']) {
+test(`横読み縦幅合わせは未読幅を予約し、先行画像の到着後も現在ページを保つ (${direction})`, async ({ page }) => {
+  const fixture = await mockReader(page, { direction, delayed: [0, 1, 2] });
+  try {
+    await page.goto('/review#mode=read&path=fit-fixture&i=0');
+    await expect(page.locator('#readerProgress')).toHaveText('1 / 120');
+    await expect.poll(() => page.locator('.page').evaluateAll(pages =>
+      pages.length > 0 && pages.every(p => p.getBoundingClientRect().width > 100)
+    )).toBe(true);
+    for (let i = 0; i < 4; i++) await page.keyboard.press('j');
+    await loaded(page, 4);
+    await expect(page.locator('#readerProgress')).toHaveText('5 / 120');
+    await expect.poll(async () => Math.abs(await rightOffset(page, 4))).toBeLessThan(3);
+    await page.evaluate(() => {
+      window.fitAnchorImage = document.querySelector('.page[data-index="4"] img');
+    });
+    fixture.release();
+    await loaded(page, 0);
+    await loaded(page, 1);
+    await loaded(page, 2);
+    await expect.poll(async () => Math.abs(await rightOffset(page, 4))).toBeLessThan(3);
+    await expect(page.locator('#readerProgress')).toHaveText('5 / 120');
+    expect(await page.evaluate(() => window.fitAnchorImage === document.querySelector('.page[data-index="4"] img'))).toBe(true);
+    await page.keyboard.press('j');
+    await loaded(page, 5);
+    await expect(page.locator('#readerProgress')).toHaveText('6 / 120');
+  } finally {
+    fixture.release();
+  }
+});
+}
+
+test('横読み縦幅合わせで仮想化境界を往復してもページを飛ばさない', async ({ page }) => {
+  await mockReader(page);
+  await page.goto('/review#mode=read&path=fit-fixture&i=16');
+  await loaded(page, 16);
+  await expect(page.locator('#readerProgress')).toHaveText('17 / 120');
+  const indices = [
+    ...Array.from({ length: 25 }, (_, i) => i + 17),
+    ...Array.from({ length: 26 }, (_, i) => 40 - i),
+  ];
+  let previous = 16;
+  for (const index of indices) {
+    await page.keyboard.press(index > previous ? 'j' : 'k');
+    await loaded(page, index);
+    await expect(page.locator('#readerProgress')).toHaveText(`${index + 1} / 120`);
+    await expect.poll(async () => Math.abs(await rightOffset(page, index))).toBeLessThan(3);
+    previous = index;
+  }
+  expect(await page.locator('.page').count()).toBeLessThanOrEqual(33);
+});
+
+test('横幅から縦幅へ切り替えた未読ページにも幅を予約する', async ({ page }) => {
+  const fixture = await mockReader(page, { fit: 'width', delayed: [0, 1, 2] });
+  try {
+    await page.goto('/review#mode=read&path=fit-fixture&i=0');
+    await togglePageFit(page);
+    await expect(page.locator('body')).toHaveClass(/is-reader-fit-height/);
+    await expect.poll(() => page.locator('.page').evaluateAll(pages =>
+      pages.length > 0 && pages.every(p => p.getBoundingClientRect().width > 100)
+    )).toBe(true);
+    fixture.release();
+    await loaded(page, 0);
+    await expect(page.locator('#readerProgress')).toHaveText('1 / 120');
+    await expect.poll(async () => Math.abs(await rightOffset(page, 0))).toBeLessThan(3);
+  } finally { fixture.release(); }
+});
+
+for (const total of [1, 10, 120]) {
+  test(`横読み縦幅合わせの末尾を右端に揃え、最後まで進捗を保存する (${total}枚)`, async ({ page }) => {
+    await mockReader(page, { total });
+    await page.goto('/review#mode=read&path=fit-fixture');
+    await loaded(page, 0);
+    await page.keyboard.press('End');
+    await loaded(page, total - 1);
+    await expect(page.locator('#readerProgress')).toHaveText(`${total} / ${total}`);
+    await expect.poll(async () => Math.abs(await rightOffset(page, total - 1))).toBeLessThan(3);
+    await page.keyboard.press('k');
+    await expect(page.locator('#readerProgress')).toHaveText(`${Math.max(1, total - 1)} / ${total}`);
+    await page.keyboard.press('j');
+    await expect(page.locator('#readerProgress')).toHaveText(`${total} / ${total}`);
+    await expect.poll(async () => Math.abs(await rightOffset(page, total - 1))).toBeLessThan(3);
+    // 最後のページで合わせ方を往復しても、必要な末尾幅を更新する。
+    await togglePageFit(page);
+    await expect(page.locator('body')).not.toHaveClass(/is-reader-fit-height/);
+    await expect(page.locator('#readerProgress')).toHaveText(`${total} / ${total}`);
+    await togglePageFit(page);
+    await expect(page.locator('body')).toHaveClass(/is-reader-fit-height/);
+    await expect.poll(async () => Math.abs(await rightOffset(page, total - 1))).toBeLessThan(3);
+    await page.reload();
+    await loaded(page, total - 1);
+    await expect(page.locator('#readerProgress')).toHaveText(`${total} / ${total}`);
+  });
+}
+
+for (const axis of ['vertical', 'horizontal']) {
+  test(`縦幅合わせは画面サイズ変更に追従して現在画像を保持する (${axis})`, async ({ page }) => {
+    await mockReader(page, { axis });
+    await page.goto('/review#mode=read&path=fit-fixture&i=40');
+    await loaded(page, 40);
+    await expect(page.locator('#readerProgress')).toHaveText('41 / 120');
+    await page.evaluate(() => { window.fitResizeImage = document.querySelector('.page[data-index="40"] img'); });
+    for (const viewport of [
+      { width: 1280, height: 600 },
+      { width: 844, height: 390 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await expect.poll(() => page.evaluate(() => {
+        const img = document.querySelector('.page[data-index="40"] img');
+        const bar = document.getElementById('readerBar');
+        return img.getBoundingClientRect().height - (innerHeight - bar.offsetHeight);
+      })).toBeLessThanOrEqual(2);
+      await expect(page.locator('#readerProgress')).toHaveText('41 / 120');
+      await expect.poll(() => page.evaluate(axis => {
+        const figure = document.querySelector('.page[data-index="40"]');
+        const stage = document.getElementById('readerStage');
+        const bar = document.getElementById('readerBar');
+        return Math.abs(axis === 'horizontal'
+          ? figure.getBoundingClientRect().right - stage.getBoundingClientRect().right
+          : figure.getBoundingClientRect().top - bar.offsetHeight);
+      }, axis)).toBeLessThan(3);
+      expect(await page.evaluate(() => window.fitResizeImage === document.querySelector('.page[data-index="40"] img'))).toBe(true);
+    }
+    if (axis === 'horizontal') {
+      await page.keyboard.press('End');
+      await loaded(page, 119);
+      await page.setViewportSize({ width: 1280, height: 600 });
+      await expect(page.locator('#readerProgress')).toHaveText('120 / 120');
+      await expect.poll(async () => Math.abs(await rightOffset(page, 119))).toBeLessThan(3);
+    }
+  });
+}
+
+test('表示設定モーダルに設定を集約し、スマホ幅でも保存とキーボード操作ができる', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockReader(page, { axis: 'vertical', fit: 'width' });
+  await page.goto('/review#mode=read&path=fit-fixture&i=0');
+  await loaded(page, 0);
+  const dialog = page.locator('#readerSettingsDialog');
+  await page.locator('#btnReaderSettings').click();
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('input[name="readerScrollAxis"][value="vertical"]')).toBeChecked();
+  await expect(page.locator('input[name="readerPageFit"][value="width"]')).toBeChecked();
+  await expect(page.locator('input[name="readerDirection"][value="rtl"]')).toBeChecked();
+  await expect(page.locator('input[name="readerDirection"][value="ltr"]')).toBeDisabled();
+  await page.keyboard.press('j');
+  await expect(page.locator('#readerProgress')).toHaveText('1 / 120');
+  await page.locator('input[name="readerScrollAxis"][value="horizontal"]').check();
+  await page.locator('input[name="readerPageFit"][value="height"]').check();
+  await page.locator('input[name="readerDirection"][value="ltr"]').check();
+  await page.keyboard.press('Escape');
+  await expect(dialog).not.toBeVisible();
+  await expect(page.locator('#readerView')).toBeVisible();
+  await expect(page.locator('#btnReaderSettings')).toBeFocused();
+  await page.reload();
+  await loaded(page, 0);
+  await page.locator('#btnReaderSettings').click();
+  for (const [name, value] of [['readerScrollAxis', 'horizontal'], ['readerPageFit', 'height'], ['readerDirection', 'ltr']]) {
+    await expect(page.locator(`input[name="${name}"][value="${value}"]`)).toBeChecked();
+  }
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect.poll(() => dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  const bounds = await dialog.boundingBox();
+  expect(bounds.x).toBeGreaterThanOrEqual(0);
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual(320);
+  for (let i = 0; i < 12; i++) {
+    await page.keyboard.press('Tab');
+    // Chromiumのnative dialogは周回時にブラウザUIへ移ることがある。
+    // 背後のreaderボタンやリンクにフォーカスが漏れないことを確認する。
+    expect(await dialog.evaluate(el =>
+      document.activeElement === document.body || el.contains(document.activeElement)
+    )).toBe(true);
+  }
+  await page.screenshot({ path: testInfo.outputPath('reader-mode-mobile.png') });
+  await page.setViewportSize({ width: 640, height: 320 });
+  await page.locator('#btnCloseReaderSettings').click();
+  await expect(dialog).not.toBeVisible();
+});
+
+for (const fit of ['width', 'height']) {
+for (const direction of ['rtl', 'ltr']) {
+  test(`開き方向に従って前後移動・仮想化・末尾・リサイズを維持する (${direction}, ${fit})`, async ({ page }) => {
+    await mockReader(page, { direction, fit });
+    await page.goto('/review#mode=read&path=fit-fixture&i=16');
+    await loaded(page, 16);
+    expect(await page.locator('#readerStage').evaluate(el => getComputedStyle(el).direction)).toBe(direction);
+    expect(await page.locator('.page[data-index="16"]').evaluate(el =>
+      el.getBoundingClientRect().left < el.nextElementSibling.getBoundingClientRect().left
+    )).toBe(direction === 'ltr');
+    for (const [key, indices] of [
+      [direction === 'ltr' ? 'ArrowRight' : 'ArrowLeft', Array.from({ length: 25 }, (_, i) => i + 17)],
+      [direction === 'ltr' ? 'ArrowLeft' : 'ArrowRight', Array.from({ length: 26 }, (_, i) => 40 - i)],
+    ]) {
+      for (const index of indices) {
+        await page.keyboard.press(key);
+        await loaded(page, index);
+        await expect(page.locator('#readerProgress')).toHaveText(`${index + 1} / 120`);
+        await expect.poll(async () => Math.abs(await rightOffset(page, index))).toBeLessThan(3);
+      }
+    }
+    expect(await page.locator('.page').count()).toBeLessThanOrEqual(33);
+    await page.keyboard.press('End');
+    await loaded(page, 119);
+    await expect(page.locator('#readerProgress')).toHaveText('120 / 120');
+    await expect.poll(async () => Math.abs(await rightOffset(page, 119))).toBeLessThan(3);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(async () => Math.abs(await rightOffset(page, 119))).toBeLessThan(3);
+    await expect(page.locator('#readerProgress')).toHaveText('120 / 120');
+    await page.keyboard.press('Home');
+    await loaded(page, 0);
+    await expect(page.locator('#readerProgress')).toHaveText('1 / 120');
+    // 実スクロールイベントによる進捗更新も両方の開き方向で成立する。
+    await page.locator('#readerStage').hover();
+    const distance = await page.locator('.page[data-index="0"]').evaluate(el => el.getBoundingClientRect().width);
+    await page.mouse.wheel(0, distance + 10);
+    await expect(page.locator('#readerProgress')).toHaveText('2 / 120');
+  });
+}
+}
+
+test('途中で開き方向を変更しても画像と現在ページを保持し、縦読みを経ても選択が残る', async ({ page }) => {
+  await mockReader(page);
+  await page.goto('/review#mode=read&path=fit-fixture&i=40');
+  await loaded(page, 40);
+  await page.evaluate(() => { window.directionImage = document.querySelector('.page[data-index="40"] img'); });
+  for (const direction of ['ltr', 'rtl', 'ltr']) {
+    await setReaderOption(page, 'readerDirection', direction);
+    await expect(page.locator('#readerProgress')).toHaveText('41 / 120');
+    await expect.poll(async () => Math.abs(await rightOffset(page, 40))).toBeLessThan(3);
+    expect(await page.evaluate(() => window.directionImage === document.querySelector('.page[data-index="40"] img'))).toBe(true);
+  }
+  await setReaderOption(page, 'readerScrollAxis', 'vertical');
+  await page.locator('#btnReaderSettings').click();
+  await expect(page.locator('input[name="readerDirection"][value="ltr"]')).toBeChecked();
+  await expect(page.locator('input[name="readerDirection"][value="ltr"]')).toBeDisabled();
+  await page.locator('#btnCloseReaderSettings').click();
+  await setReaderOption(page, 'readerScrollAxis', 'horizontal');
+  expect(await page.locator('#readerStage').evaluate(el => getComputedStyle(el).direction)).toBe('ltr');
+  await expect(page.locator('#readerProgress')).toHaveText('41 / 120');
+  await page.reload();
+  await loaded(page, 40);
+  expect(await page.locator('#readerStage').evaluate(el => getComputedStyle(el).direction)).toBe('ltr');
+  await expect.poll(async () => Math.abs(await rightOffset(page, 40))).toBeLessThan(3);
+});
+
+test('開き方向の保存値が不正なら従来の右開きで表示する', async ({ page }) => {
+  await mockReader(page, { direction: 'invalid' });
+  await page.goto('/review#mode=read&path=fit-fixture&i=1');
+  await loaded(page, 1);
+  expect(await page.locator('#readerStage').evaluate(el => getComputedStyle(el).direction)).toBe('rtl');
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.locator('#readerProgress')).toHaveText('3 / 120');
+});
+
+test('表示設定を開いている間は背景の読書位置を動かさない', async ({ page }) => {
+  await mockReader(page, { axis: 'vertical' });
+  await page.goto('/review#mode=read&path=fit-fixture&i=40');
+  await loaded(page, 40);
+  await page.locator('#btnReaderSettings').click();
+  const before = await page.evaluate(() => window.scrollY);
+  await page.mouse.move(2, 2);
+  await page.mouse.wheel(0, 500);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(await page.evaluate(() => window.scrollY)).toBe(before);
+  await expect(page.locator('#readerSettingsDialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#readerProgress')).toHaveText('41 / 120');
+});
+
+test.describe('PCのスクロールバーがある縦読み', () => {
+  for (const fit of ['width', 'height']) {
+    test(`横読みから切り替えた後もホイールで連続して読める (${fit})`, async ({ page }) => {
+      await mockReader(page, { fit });
+      await page.addInitScript(() => {
+        window.resizeProbe = [];
+        visualViewport.addEventListener('resize', () => {
+          window.resizeProbe.push([visualViewport.width, visualViewport.height, scrollY]);
+          if (window.resizeProbe.length > 30) window.resizeProbe.shift();
+        });
+      });
+      await page.goto('/review#mode=read&path=fit-fixture&i=40');
+      await loaded(page, 40);
+      await setReaderOption(page, 'readerScrollAxis', 'vertical');
+      await page.mouse.move(300, 300);
+      for (let i = 0; i < 10; i++) {
+        const before = await page.evaluate(() => scrollY);
+        await page.mouse.wheel(0, 300);
+        await expect.poll(() => page.evaluate(() => scrollY), {
+          message: `wheel ${i}: ${JSON.stringify(await page.evaluate(() => window.resizeProbe))}`,
+        }).toBeGreaterThan(before + 250);
+      }
+    });
+  }
+});
+
+test('縦読み切替前の遅延した位置復帰が手動スクロールを巻き戻さない', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await mockReader(page, { delayed: [39, 40, 41] });
+  try {
+    await page.goto('/review#mode=read&path=fit-fixture&i=40');
+    await expect(page.locator('#readerProgress')).toHaveText('41 / 120');
+    await setReaderOption(page, 'readerScrollAxis', 'vertical');
+    const offset = () => page.locator('.page[data-index="40"]').evaluate(el =>
+      el.getBoundingClientRect().top - document.getElementById('readerBar').offsetHeight
+    );
+    await page.mouse.move(200, 300);
+    await page.mouse.wheel(0, 150);
+    await expect.poll(offset).toBeLessThan(-140);
+    const before = await offset();
+    fixture.release();
+    for (const index of [39, 40, 41]) await loaded(page, index);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(Math.abs(await offset() - before)).toBeLessThan(3);
+  } finally { fixture.release(); }
+});
+
+for (const fit of ['width', 'height']) {
+  test(`スマホのアドレスバー伸縮で縦読みの途中位置を戻さない (${fit})`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockReader(page, { fit, portraitHeight: 4800 });
+    await page.goto('/review#mode=read&path=fit-fixture&i=40');
+    await loaded(page, 40);
+    await setReaderOption(page, 'readerScrollAxis', 'vertical');
+    await page.mouse.move(200, 300);
+    await page.evaluate(() => { window.mobileScrollImage = document.querySelector('.page[data-index="40"] img'); });
+    const offset = () => page.locator('.page[data-index="40"]').evaluate(el =>
+      el.getBoundingClientRect().top - document.getElementById('readerBar').offsetHeight
+    );
+    for (const height of [900, 844, 880, 844]) {
+      const previous = await offset();
+      await page.mouse.wheel(0, 50);
+      await expect.poll(offset).toBeLessThan(previous - 40);
+      const before = await offset();
+      await page.setViewportSize({ width: 390, height });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect.poll(async () => Math.abs(await offset() - before)).toBeLessThan(3);
+      await expect(page.locator('#readerProgress')).toHaveText('41 / 120');
+    }
+    const before = await offset();
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('resize'));
+      visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(Math.abs(await offset() - before)).toBeLessThan(3);
+    // visualViewportだけが変わるブラウザも、レイアウトviewportのresizeと同様に扱う。
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, 'height', { configurable: true, value: visualViewport.height - 40 });
+      visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(Math.abs(await offset() - before)).toBeLessThan(3);
+    await page.evaluate(() => {
+      delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(Math.abs(await offset() - before)).toBeLessThan(3);
+    expect(await page.evaluate(() => window.mobileScrollImage === document.querySelector('.page[data-index="40"] img'))).toBe(true);
+  });
+}

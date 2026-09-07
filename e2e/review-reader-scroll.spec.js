@@ -1,3 +1,4 @@
+const { setReaderOption, togglePageFit } = require('./helpers/reader-settings');
 // 実データ・稼働サーバー不要。実際の UI と合成画像で仮想化境界を往復する。
 const { test, expect } = require("@playwright/test");
 const path = require("path");
@@ -171,8 +172,8 @@ test("既定は縦スクロールで、横に切り替えてキー送りでき�
   await page.goto("/review#mode=read&path=fixture&i=0");
   await loaded(page, 1);
   await expect(page.locator("body")).not.toHaveClass(/is-reader-horizontal/);
-  await expect(page.locator("#btnScrollAxis")).toBeVisible();
-  await page.locator("#btnScrollAxis").click();
+  await expect(page.locator("#btnReaderSettings")).toBeVisible();
+  await setReaderOption(page, 'readerScrollAxis', 'horizontal');
   await expect(page.locator("body")).toHaveClass(/is-reader-horizontal/);
   await expect.poll(() => page.evaluate(() => {
     const stage = document.getElementById("readerStage");
@@ -201,7 +202,67 @@ test("横スクロール選択は再読込後も残る", async ({ page }) => {
   await page.goto("/review#mode=read&path=fixture&i=0");
   await loaded(page, 1);
   await expect(page.locator("body")).toHaveClass(/is-reader-horizontal/);
-  await expect(page.locator("#btnScrollAxis")).toHaveAttribute("aria-pressed", "true");
+  await page.locator('#btnReaderSettings').click();
+  await expect(page.locator('input[name="readerScrollAxis"][value="horizontal"]')).toBeChecked();
+  await page.locator('#btnCloseReaderSettings').click();
+});
+
+test("既定は横幅合わせで、縦幅に切り替えて再読込後も残る", async ({ page }) => {
+  await mockReview(page);
+  await page.addInitScript(() => localStorage.setItem("review.scrollAxis", "horizontal"));
+  await page.goto("/review#mode=read&path=fixture&i=0");
+  await loaded(page, 1);
+  await expect(page.locator("body")).not.toHaveClass(/is-reader-fit-height/);
+  await expect(page.locator("#btnReaderSettings")).toBeVisible();
+  await togglePageFit(page);
+  await expect(page.locator("body")).toHaveClass(/is-reader-fit-height/);
+  await page.locator('#btnReaderSettings').click();
+  await expect(page.locator('input[name="readerPageFit"][value="height"]')).toBeChecked();
+  await page.locator('#btnCloseReaderSettings').click();
+  await page.reload();
+  await loaded(page, 1);
+  await expect(page.locator("body")).toHaveClass(/is-reader-fit-height/);
+});
+
+test("合わせ方切替で表示中の画像を保ち、隣ページとの隙間を開けない", async ({ page }) => {
+  await mockReview(page);
+  await page.addInitScript(() => localStorage.setItem("review.scrollAxis", "horizontal"));
+  await page.goto("/review#mode=read&path=fixture&i=4");
+  await loaded(page, 4);
+  await expect(page.locator("#readerProgress")).toHaveText("5 / 120");
+  const img = page.locator('.page[data-index="4"] img');
+  await expect(img).toBeVisible();
+  await togglePageFit(page);
+  await expect(page.locator("body")).toHaveClass(/is-reader-fit-height/);
+  await expect(page.locator("#readerProgress")).toHaveText("5 / 120");
+  await expect(img).toBeVisible();
+  await expect.poll(() => page.evaluate(() => {
+    const el = document.querySelector('.page[data-index="4"] img');
+    return !!(el && el.isConnected && el.complete && el.naturalWidth > 0);
+  })).toBe(true);
+  await expect.poll(() => page.evaluate(() => {
+    const stage = document.getElementById("readerStage");
+    const a = document.querySelector('.page[data-index="4"]');
+    const b = document.querySelector('.page[data-index="5"]');
+    if (!stage || !a || !b) return 9999;
+    const imgA = a.querySelector("img");
+    const imgB = b.querySelector("img");
+    if (!imgA || !imgB) return 9999;
+    const gap = Math.abs(
+      imgA.getBoundingClientRect().left - imgB.getBoundingClientRect().right
+    );
+    const align = Math.abs(
+      a.getBoundingClientRect().right - stage.getBoundingClientRect().right
+    );
+    return Math.max(gap, align);
+  })).toBeLessThan(8);
+  await togglePageFit(page);
+  await expect(page.locator("body")).not.toHaveClass(/is-reader-fit-height/);
+  await expect(page.locator("#readerProgress")).toHaveText("5 / 120");
+  await expect.poll(() => page.evaluate(() => {
+    const el = document.querySelector('.page[data-index="4"] img');
+    return !!(el && el.isConnected && el.complete && el.naturalWidth > 0);
+  })).toBe(true);
 });
 
 test.describe("reader horizontal phone 390px", () => {
@@ -223,6 +284,28 @@ test.describe("reader horizontal phone 390px", () => {
       const imgOverflow = Math.max(0, ir.width - sr.width - 1, ir.height - sr.height - 1);
       return widthErr + imgOverflow;
     })).toBeLessThan(3);
+  });
+
+  test("縦幅合わせでは縦長ページが画面幅を超える", async ({ page }) => {
+    await mockReview(page);
+    await page.addInitScript(() => {
+      localStorage.setItem("review.scrollAxis", "horizontal");
+      localStorage.setItem("review.pageFit", "height");
+    });
+    await page.goto("/review#mode=read&path=fixture&i=1");
+    await loaded(page, 1);
+    await expect(page.locator("body")).toHaveClass(/is-reader-fit-height/);
+    await expect.poll(() => page.evaluate(() => {
+      const stage = document.getElementById("readerStage");
+      const fig = document.querySelector('.page[data-index="1"]');
+      const img = fig && fig.querySelector("img");
+      if (!stage || !fig || !img || !img.complete) return 0;
+      const sr = stage.getBoundingClientRect();
+      const ir = img.getBoundingClientRect();
+      const heightErr = Math.abs(ir.height - sr.height);
+      const wider = ir.width > stage.clientWidth + 8 ? 1 : 0;
+      return wider === 1 && heightErr < 8 ? 1 : 0;
+    })).toBe(1);
   });
 });
 

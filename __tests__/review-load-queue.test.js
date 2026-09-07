@@ -76,6 +76,14 @@ describe("createPageLoadQueue", () => {
     expect(normalizeReaderScrollAxis("rtl")).toBe("vertical");
   });
 
+  test("normalizeReaderPageFit は不正値を横幅に戻すこと", () => {
+    const { normalizeReaderPageFit } = require("../public/js/review-load-queue");
+    expect(normalizeReaderPageFit("height")).toBe("height");
+    expect(normalizeReaderPageFit("width")).toBe("width");
+    expect(normalizeReaderPageFit(null)).toBe("width");
+    expect(normalizeReaderPageFit("cover")).toBe("width");
+  });
+
   test("parseReviewHash は i= を明示ページとして読むこと", () => {
     const {
       parseReviewHash,

@@ -11,6 +11,7 @@
  * - 5000 枚超は打ち切り表示。j/k・矢印・Space でページ移動
  * - 枚数が多いときだけウィンドウ仮想化（スペーサー。典型 200 枚でも範囲外は DOM に載せない）
  * - リーダーは既定で縦スクロール。横は右開き（#readerStage）。選択は localStorage
+ * - ページ合わせは既定で横幅。縦幅にも切替（review.pageFit）。hash には載せない
  * - WebDAV クライアント向け挙動には触れない（別プレフィックスの閲覧専用）
  */
 
@@ -26,6 +27,10 @@
   const STORAGE_PROGRESS = "review.progress.";
   /** "vertical" | "horizontal"。未設定は縦（既存リーダーと互換） */
   const STORAGE_SCROLL_AXIS = "review.scrollAxis";
+  /** "width" | "height"。未設定は横幅（1ページが画面幅に収まる） */
+  const STORAGE_PAGE_FIT = "review.pageFit";
+  /** "rtl" | "ltr"。未設定・不正値は右開き。 */
+  const STORAGE_READING_DIRECTION = "review.readingDirection";
   const PROGRESS_MAX_ENTRIES = 80;
   // 設定画面と共通（/setting のダーク切替と同期）
   const STORAGE_THEME = "settings_theme";
@@ -48,7 +53,10 @@
     readerEnd: document.getElementById("readerEnd"),
     readerTruncate: document.getElementById("readerTruncate"),
     btnCloseReader: document.getElementById("btnCloseReader"),
-    btnScrollAxis: document.getElementById("btnScrollAxis"),
+    btnReaderSettings: document.getElementById("btnReaderSettings"),
+    readerSettingsDialog: document.getElementById("readerSettingsDialog"),
+    btnCloseReaderSettings: document.getElementById("btnCloseReaderSettings"),
+    readerDirectionGroup: document.getElementById("readerDirectionGroup"),
     topbar: document.getElementById("topbar"),
   };
 
@@ -99,6 +107,8 @@
   let winStart = 0;
   let winEnd = 0;
   let useReaderWindow = false;
+  /** 切替後の遅延ピンが、その後のキー送りを巻き戻さないようにする */
+  let readerPinGen = 0;
   const pageLoadQueue = (
     typeof ReviewLoadQueue !== "undefined" && ReviewLoadQueue.createPageLoadQueue
       ? ReviewLoadQueue.createPageLoadQueue
@@ -191,21 +201,96 @@
     }
   }
 
+  function getStoredReadingDirection() {
+    try {
+      return localStorage.getItem(STORAGE_READING_DIRECTION) === "ltr"
+        ? "ltr"
+        : "rtl";
+    } catch (_) {
+      return "rtl";
+    }
+  }
+
+  function isReaderLtr() {
+    return document.body.classList.contains("is-reader-ltr");
+  }
+
+  function readerSettingsRadios(name) {
+    return document.querySelectorAll(
+      `#readerSettingsDialog input[name="${name}"]`
+    );
+  }
+
+  function syncReaderSettingsControls() {
+    const axis = getStoredScrollAxis();
+    const fit = getStoredPageFit();
+    const direction = getStoredReadingDirection();
+    readerSettingsRadios("readerScrollAxis").forEach((input) => {
+      input.checked = input.value === axis;
+    });
+    readerSettingsRadios("readerPageFit").forEach((input) => {
+      input.checked = input.value === fit;
+    });
+    readerSettingsRadios("readerDirection").forEach((input) => {
+      input.checked = input.value === direction;
+    });
+    if (els.readerDirectionGroup) {
+      els.readerDirectionGroup.disabled = axis !== "horizontal";
+    }
+  }
+
   /**
-   * 切替ボタンの表示を現在軸に合わせる。押すと反対方向へ行く旨を title にする。
+   * 読み方向を反映し、モーダルの選択状態を同期する。
    * @param {"vertical"|"horizontal"} axis
    */
   function applyScrollAxisClass(axis) {
     const horizontal = axis === "horizontal";
     document.body.classList.toggle("is-reader-horizontal", horizontal);
-    const btn = els.btnScrollAxis;
-    if (!btn) return;
-    const glyph = btn.querySelector(".icon-glyph");
-    const label = horizontal ? "縦スクロールに切替" : "横スクロールに切替";
-    if (glyph) glyph.textContent = horizontal ? "↕" : "↔";
-    btn.title = label;
-    btn.setAttribute("aria-label", label);
-    btn.setAttribute("aria-pressed", horizontal ? "true" : "false");
+    syncReaderSettingsControls();
+  }
+
+  function applyReaderDirectionClass(direction) {
+    document.body.classList.toggle("is-reader-ltr", direction === "ltr");
+    syncReaderSettingsControls();
+  }
+
+  /**
+   * 縦幅合わせ中か。class は showReader / setPageFit が localStorage と同期する。
+   */
+  function isReaderFitHeight() {
+    return document.body.classList.contains("is-reader-fit-height");
+  }
+
+  function readerViewportHeight() {
+    const visualHeight =
+      window.visualViewport && Number(window.visualViewport.height);
+    return visualHeight > 0 ? visualHeight : window.innerHeight || 600;
+  }
+
+  function getStoredPageFit() {
+    const normalize = RQ.normalizeReaderPageFit
+      ? RQ.normalizeReaderPageFit
+      : function (v) {
+          return v === "height" ? "height" : "width";
+        };
+    try {
+      return normalize(localStorage.getItem(STORAGE_PAGE_FIT));
+    } catch (_) {
+      return "width";
+    }
+  }
+
+  /**
+   * 合わせ方と表示可能な高さを反映し、モーダルの選択状態を同期する。
+   * @param {"width"|"height"} fit
+   */
+  function applyPageFitClass(fit) {
+    const height = fit === "height";
+    document.body.classList.toggle("is-reader-fit-height", height);
+    const bar = (els.readerBar && els.readerBar.offsetHeight) || 0;
+    const viewH = Math.max(120, readerViewportHeight() - bar);
+    document.body.style.setProperty("--reader-fit-height", `${viewH}px`);
+    syncReaderSettingsControls();
   }
 
   /**
@@ -374,7 +459,13 @@
   function showBrowse() {
     els.browseView.hidden = false;
     els.readerView.hidden = true;
-    document.body.classList.remove("is-reading", "is-reader-horizontal");
+    document.body.classList.remove(
+      "is-reading",
+      "is-reader-horizontal",
+      "is-reader-fit-height",
+      "is-reader-ltr"
+    );
+    document.body.style.removeProperty("--reader-fit-height");
   }
 
   function showReader() {
@@ -382,6 +473,8 @@
     els.readerView.hidden = false;
     document.body.classList.add("is-reading");
     applyScrollAxisClass(getStoredScrollAxis());
+    applyPageFitClass(getStoredPageFit());
+    applyReaderDirectionClass(getStoredReadingDirection());
   }
 
   /**
@@ -615,12 +708,15 @@
     }
     pageLoadQueue.clear();
     clearReaderScrollTracking();
+    clearReaderResizeTracking();
+    closeReaderSettings();
     if (pageObserver) {
       pageObserver.disconnect();
       pageObserver = null;
     }
     els.pages.innerHTML = "";
     els.readerEnd.hidden = true;
+    els.readerEnd.style.width = "";
     if (els.readerTruncate) {
       els.readerTruncate.hidden = true;
       els.readerTruncate.textContent = "";
@@ -631,6 +727,7 @@
     winStart = 0;
     winEnd = 0;
     useReaderWindow = false;
+    readerPinGen += 1;
   }
 
   function saveProgress(relPath, index) {
@@ -690,15 +787,21 @@
     im.decoding = "async";
     const settle = () => {
       if (slot.isConnected) {
+        const figure = slot.closest(".page");
+        const anchor = captureReaderAnchor();
         slot.classList.add("is-loaded");
+        // 未読ページ用の予約幅/高さを実画像のサイズへ解放する。解放で
+        // 前後ページが動くため、現在ページの基準辺を同じ画面位置へ戻す。
         slot.style.height = "";
         slot.style.width = "";
-        const figure = slot.closest(".page");
         if (figure && figure.isConnected) {
           const i = Number(figure.dataset.index);
           const size = pageAlongSize(figure);
           if (Number.isFinite(i) && size > 0) pageAlongSizes[i] = size;
         }
+        refreshReaderSpacers();
+        refreshReaderEndWidth();
+        restoreReaderAnchor(anchor);
       }
       if (onSettled) onSettled();
     };
@@ -777,8 +880,46 @@
 
   function pageAlongViewportEdge(el) {
     const rect = el.getBoundingClientRect();
-    // 横は右開きなので「読みの開始辺」は右端
-    return isReaderHorizontal() ? rect.right : rect.top;
+    // 横は読み方向に応じた開始辺（右開きは右、左開きは左）。
+    if (isReaderHorizontal()) return isReaderLtr() ? rect.left : rect.right;
+    return rect.top;
+  }
+
+  /**
+   * 画像の到着や予約サイズの解放でレイアウトが変わっても、現在ページの
+   * 読み始め側（横は右辺、縦は上辺）を画面内の同じ位置へ戻す。
+   * @returns {{ element: Element|null, edge: number|null }}
+   */
+  function captureReaderAnchor() {
+    const element = els.pages
+      ? els.pages.querySelector(`.page[data-index="${lastVisibleIndex}"]`)
+      : null;
+    return {
+      element,
+      edge: element ? pageAlongViewportEdge(element) : null,
+    };
+  }
+
+  /** @param {{ element: Element|null, edge: number|null }} anchor */
+  function restoreReaderAnchor(anchor) {
+    if (
+      !anchor ||
+      !anchor.element ||
+      !anchor.element.isConnected ||
+      typeof anchor.edge !== "number"
+    ) {
+      return;
+    }
+    const edgeAfter = pageAlongViewportEdge(anchor.element);
+    if (!Number.isFinite(edgeAfter)) return;
+    if (isReaderHorizontal()) {
+      applyHorizontalScrollForScreenDelta(anchor.edge - edgeAfter);
+    } else {
+      // ブラウザのscroll anchoringやスクロール範囲の変化によって、
+      // layout後のscrollYは既に補正されていることがある。現在位置へ
+      // 残った画面上の差分だけ足し、補正前のscroll値へ巻き戻さない。
+      setReaderScrollAlong(getReaderScrollAlong() + edgeAfter - anchor.edge);
+    }
   }
 
   /**
@@ -786,7 +927,8 @@
    */
   function readerViewportAnchor() {
     if (isReaderHorizontal() && els.readerStage) {
-      return els.readerStage.getBoundingClientRect().right - 4;
+      const rect = els.readerStage.getBoundingClientRect();
+      return isReaderLtr() ? rect.left + 4 : rect.right - 4;
     }
     return ((els.readerBar && els.readerBar.offsetHeight) || 0) + 4;
   }
@@ -802,14 +944,28 @@
   }
 
   /**
-   * 未ロードページの進行方向サイズ。縦は幅×1.5（aspect 2/3）。
-   * 横は1ページ＝ステージ幅（画像は contain）。clientWidth=0 のときは innerWidth。
+   * 未ロードページの進行方向サイズ。
+   * 縦・横幅合わせ: 列幅×1.5。縦・縦幅合わせ: ビューポート高さ−バー。
+   * 横・横幅合わせ: ステージ幅。横・縦幅合わせ: 高さ×2/3（aspect 2/3 の幅見積もり）。
    */
   function estimatedPageAlongSize() {
     if (isReaderHorizontal()) {
+      if (isReaderFitHeight()) {
+        const measured =
+          (els.readerStage && els.readerStage.clientHeight) ||
+          (els.pages && els.pages.clientHeight) ||
+          0;
+        const bar = (els.readerBar && els.readerBar.offsetHeight) || 0;
+        const fallback = Math.max(120, readerViewportHeight() - bar);
+        return Math.round((measured > 0 ? measured : fallback) * (2 / 3));
+      }
       const measured =
         (els.readerStage && els.readerStage.clientWidth) || 0;
       return Math.max(1, Math.round(measured > 0 ? measured : window.innerWidth || 400));
+    }
+    if (isReaderFitHeight()) {
+      const bar = (els.readerBar && els.readerBar.offsetHeight) || 0;
+      return Math.max(120, readerViewportHeight() - bar);
     }
     const w =
       (els.pages && els.pages.clientWidth) ||
@@ -827,6 +983,48 @@
     return sum + Math.max(0, count - 1) * readerPageGap();
   }
 
+  /**
+   * 横読み・縦幅合わせの末尾が画面右端まで移動できるよう、読了表示の
+   * 外側幅を補う。width は全体幅（グローバル box-sizing: border-box）で扱う。
+   */
+  function refreshReaderEndWidth() {
+    const end = els.readerEnd;
+    const stage = els.readerStage;
+    if (
+      !end ||
+      !stage ||
+      end.hidden ||
+      !readerImages.length ||
+      !isReaderHorizontal() ||
+      !isReaderFitHeight()
+    ) {
+      if (end) end.style.width = "";
+      return;
+    }
+    const stageWidth = stage.clientWidth;
+    if (stageWidth <= 0) return;
+
+    // 一度自然幅へ戻して offsetWidth から padding 込みの外側幅を得る。
+    end.style.width = "";
+    const naturalOuterWidth = end.offsetWidth;
+    const lastIndex = readerImages.length - 1;
+    const lastPage = els.pages.querySelector(
+      `.page[data-index="${lastIndex}"]`
+    );
+    const renderedWidth = lastPage ? pageAlongSize(lastPage) : 0;
+    const knownWidth = pageAlongSizes[lastIndex];
+    const lastPageWidth =
+      renderedWidth > 0
+        ? renderedWidth
+        : Number.isFinite(knownWidth) && knownWidth > 0
+          ? knownWidth
+          : estimatedPageAlongSize();
+    const requiredOuterWidth = Math.max(0, stageWidth - lastPageWidth);
+    if (requiredOuterWidth > naturalOuterWidth) {
+      end.style.width = `${Math.ceil(requiredOuterWidth)}px`;
+    }
+  }
+
   function createPageFigure(img, index) {
     const figure = document.createElement("figure");
     figure.className = "page";
@@ -837,8 +1035,26 @@
         </div>`;
     const slot = figure.querySelector(".page-slot");
     const known = pageAlongSizes[index];
-    if (slot && Number.isFinite(known) && known > 0 && !isReaderHorizontal()) {
-      // 横は CSS で 100cqw 固定。インライン幅を付けると画面幅と食い違う。
+    if (slot && isReaderHorizontal() && isReaderFitHeight()) {
+      // 縦幅合わせでは未ロード img の max-content 幅が 0 になるため、
+      // 既知の実測幅を優先し、未計測でも正の推定幅を予約する。
+      const reserved =
+        Number.isFinite(known) && known > 0
+          ? known
+          : estimatedPageAlongSize();
+      if (Number.isFinite(reserved) && reserved > 0) {
+        slot.style.width = `${reserved}px`;
+      }
+    } else if (slot && !isReaderHorizontal() && isReaderFitHeight()) {
+      const reserved =
+        Number.isFinite(known) && known > 0
+          ? known
+          : estimatedPageAlongSize();
+      if (Number.isFinite(reserved) && reserved > 0) {
+        slot.style.height = `${reserved}px`;
+      }
+    } else if (slot && !isReaderHorizontal() && Number.isFinite(known) && known > 0) {
+      // 横幅合わせでも、一度測った縦寸法は再表示時の予約に使う。
       slot.style.height = `${known}px`;
     }
     return figure;
@@ -849,6 +1065,47 @@
       const i = Number(el.dataset.index);
       const size = pageAlongSize(el);
       if (Number.isFinite(i) && size > 0) pageAlongSizes[i] = size;
+    });
+  }
+
+  /**
+   * 合わせ軸切替で残るインライン幅/高さは CSS より優先され、隙間や見切れの原因になる。
+   */
+  function clearPageSlotInlineSizes() {
+    if (!els.pages) return;
+    const pendingWidth = isReaderHorizontal() && isReaderFitHeight()
+      ? estimatedPageAlongSize()
+      : 0;
+    const pendingHeight = !isReaderHorizontal() && isReaderFitHeight()
+      ? estimatedPageAlongSize()
+      : 0;
+    els.pages.querySelectorAll(".page-slot").forEach((slot) => {
+      // 軸・合わせ方の変更前の実測値は捨てるが、未読ページは幅0にしない。
+      slot.style.width = pendingWidth > 0 && !slot.classList.contains("is-loaded")
+        ? `${pendingWidth}px`
+        : "";
+      slot.style.height = pendingHeight > 0 && !slot.classList.contains("is-loaded")
+        ? `${pendingHeight}px`
+        : "";
+    });
+  }
+
+  function refreshReaderSpacers() {
+    if (!useReaderWindow) {
+      readerSpacer("top", 0);
+      readerSpacer("bottom", 0);
+      return;
+    }
+    captureVisiblePageHeights();
+    readerSpacer("top", spacerPixelAlong(0, winStart));
+    readerSpacer("bottom", spacerPixelAlong(winEnd, readerImages.length));
+  }
+
+  function observeReaderPages() {
+    ensurePageObserver();
+    els.pages.querySelectorAll(".page").forEach((el) => {
+      pageObserver.observe(el);
+      el.dataset.observed = "1";
     });
   }
 
@@ -924,18 +1181,20 @@
     const total = readerImages.length;
     if (!total) return;
     if (!useReaderWindow) {
-      if (!opts || !opts.force) return;
-      if (pageObserver) pageObserver.disconnect();
-      els.pages.innerHTML = "";
-      const frag = document.createDocumentFragment();
-      readerImages.forEach((img, i) => {
-        frag.appendChild(createPageFigure(img, i));
-      });
-      els.pages.appendChild(frag);
-      winStart = 0;
-      winEnd = total;
-      ensurePageObserver();
-      els.pages.querySelectorAll(".page").forEach((el) => pageObserver.observe(el));
+      const hasPages = !!els.pages.querySelector(".page");
+      if (hasPages && (!opts || !opts.force)) return;
+      if (!hasPages) {
+        if (pageObserver) pageObserver.disconnect();
+        els.pages.innerHTML = "";
+        const frag = document.createDocumentFragment();
+        readerImages.forEach((img, i) => {
+          frag.appendChild(createPageFigure(img, i));
+        });
+        els.pages.appendChild(frag);
+        winStart = 0;
+        winEnd = total;
+      }
+      observeReaderPages();
       return;
     }
 
@@ -943,6 +1202,7 @@
       ? RQ.readerWindowRange(center, total, READER_WINDOW_RADIUS)
       : { start: 0, end: total };
     if (
+      !(opts && opts.force) &&
       range.start === winStart &&
       range.end === winEnd &&
       els.pages.querySelector(".page")
@@ -991,14 +1251,7 @@
     readerSpacer("bottom", botH);
     winStart = range.start;
     winEnd = range.end;
-    ensurePageObserver();
-    const currentPages = els.pages.querySelectorAll(".page");
-    currentPages.forEach((el) => {
-      if (!el.dataset.observed) {
-        pageObserver.observe(el);
-        el.dataset.observed = "1";
-      }
-    });
+    observeReaderPages();
     if (preserveScroll) {
       const anchorAfter = els.pages.querySelector(
         `.page[data-index="${anchorIndex}"]`
@@ -1026,6 +1279,7 @@
    * @param {number} index
    */
   function scrollReaderToIndex(index) {
+    refreshReaderEndWidth();
     if (
       useReaderWindow &&
       !els.pages.querySelector(`.page[data-index="${index}"]`)
@@ -1041,8 +1295,11 @@
         );
         return;
       }
+      const stageRect = stage.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
       applyHorizontalScrollForScreenDelta(
-        stage.getBoundingClientRect().right - target.getBoundingClientRect().right
+        (isReaderLtr() ? stageRect.left : stageRect.right) -
+          (isReaderLtr() ? targetRect.left : targetRect.right)
       );
       return;
     }
@@ -1059,6 +1316,7 @@
   function goToReaderIndex(index) {
     const total = readerImages.length;
     if (!total) return;
+    readerPinGen += 1;
     const next = Math.min(total - 1, Math.max(0, index | 0));
     lastVisibleIndex = next;
     rebuildReaderWindow(next, { preserveScroll: false });
@@ -1073,6 +1331,7 @@
    * 仮想化時は data-index（DOM 順ではない）を現在ページにする。
    */
   function syncReaderProgressFromScroll() {
+    if (readerResizeActive || readerResizeRaf) return;
     const pageEls = els.pages.querySelectorAll(".page");
     if (!pageEls.length) return;
     const total = readerImages.length;
@@ -1082,8 +1341,12 @@
     let currentIdx = Number(pageEls[0].dataset.index) || 0;
     for (let i = 0; i < pageEls.length; i++) {
       const edge = pageAlongViewportEdge(pageEls[i]);
-      // 縦: 上辺が基準線を越えたら現在。横（右開き）: 右辺が右基準線に達したら現在。
-      const passed = horizontal ? edge >= anchor : edge <= anchor;
+      // 縦: 上辺が基準線を越えたら現在。横は読み始め辺が基準線に達したら現在。
+      const passed = horizontal
+        ? isReaderLtr()
+          ? edge <= anchor
+          : edge >= anchor
+        : edge <= anchor;
       if (passed) currentIdx = Number(pageEls[i].dataset.index);
       else break;
     }
@@ -1108,6 +1371,139 @@
   let readerScrollHandler = null;
   /** @type {((ev: WheelEvent) => void) | null} */
   let readerWheelHandler = null;
+  /** @type {number} */
+  let readerResizeRaf = 0;
+  /** @type {(() => void) | null} */
+  let readerResizeHandler = null;
+  /** @type {VisualViewport|null} */
+  let readerVisualViewport = null;
+  let readerResizeActive = false;
+  /** @type {{width:number,height:number,visualWidth:number,visualHeight:number}|null} */
+  let readerResizeSize = null;
+  /** @type {{width:number,height:number,visualWidth:number,visualHeight:number}|null} */
+  let readerResizePendingSize = null;
+
+  function getReaderResizeSize() {
+    const vv = window.visualViewport;
+    const numberOrZero = (value) => {
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    return {
+      width: numberOrZero(window.innerWidth),
+      height: numberOrZero(window.innerHeight),
+      visualWidth: numberOrZero(vv && vv.width),
+      visualHeight: numberOrZero(vv && vv.height),
+    };
+  }
+
+  function isSameReaderResizeSize(a, b) {
+    return (
+      !!a &&
+      !!b &&
+      a.width === b.width &&
+      a.height === b.height &&
+      a.visualWidth === b.visualWidth &&
+      a.visualHeight === b.visualHeight
+    );
+  }
+
+  function readerResizeWidthChanged(a, b) {
+    return (
+      !a ||
+      !b ||
+      a.width !== b.width ||
+      a.visualWidth !== b.visualWidth
+    );
+  }
+
+  function clearReaderResizeTracking() {
+    if (readerResizeRaf) {
+      cancelAnimationFrame(readerResizeRaf);
+      readerResizeRaf = 0;
+    }
+    if (readerResizeHandler) {
+      window.removeEventListener("resize", readerResizeHandler);
+      if (readerVisualViewport) {
+        readerVisualViewport.removeEventListener("resize", readerResizeHandler);
+      }
+      readerResizeHandler = null;
+      readerVisualViewport = null;
+    }
+    readerResizeSize = null;
+    readerResizePendingSize = null;
+    readerResizeActive = false;
+  }
+
+  function applyReaderResize() {
+    readerResizeRaf = 0;
+    const previousSize = readerResizeSize;
+    const nextSize = readerResizePendingSize || getReaderResizeSize();
+    readerResizePendingSize = null;
+    readerResizeSize = nextSize;
+    if (els.readerView.hidden || !readerImages.length) return;
+    if (isSameReaderResizeSize(previousSize, nextSize)) return;
+
+    const widthChanged = readerResizeWidthChanged(previousSize, nextSize);
+    const verticalHeightOnly = !isReaderHorizontal() && !widthChanged;
+    const preserveVerticalAnchor = verticalHeightOnly && isReaderFitHeight();
+    // 縦読み・横幅合わせでは高さだけのviewport変化で画像寸法が変わらない。
+    // キャッシュ再計算や強制スクロールを行わず、スクロール位置をそのまま保つ。
+    if (verticalHeightOnly && !preserveVerticalAnchor) {
+      syncReaderProgressFromScroll();
+      return;
+    }
+
+    const anchor = preserveVerticalAnchor ? captureReaderAnchor() : null;
+    readerResizeActive = true;
+    try {
+      applyPageFitClass(getStoredPageFit());
+      clearPageSlotInlineSizes();
+      // 画面外の旧推定値は新しいビューポートへ持ち越さず、表示中の
+      // 実測値/予約値と新しい fallback からスペーサーを再計算する。
+      pageAlongSizes = [];
+      refreshReaderSpacers();
+      refreshReaderEndWidth();
+      if (preserveVerticalAnchor) {
+        // 縦幅合わせは画像高さが変わるため、CSS反映前の同じfigureの
+        // 画面位置を復元し、ページ途中の読み位置を維持する。
+        restoreReaderAnchor(anchor);
+      } else {
+        // 幅変更（回転・実リサイズ）と横読みは従来どおり、現在ページを
+        // 新しいviewport基準へ揃える。
+        scrollReaderToIndex(lastVisibleIndex);
+      }
+    } finally {
+      readerResizeActive = false;
+    }
+    syncReaderProgressFromScroll();
+  }
+
+  function scheduleReaderResize() {
+    if (els.readerView.hidden || !readerImages.length) return;
+    const nextSize = getReaderResizeSize();
+    if (isSameReaderResizeSize(nextSize, readerResizePendingSize)) return;
+    readerResizePendingSize = nextSize;
+    if (readerResizeRaf) return;
+    if (isSameReaderResizeSize(nextSize, readerResizeSize)) {
+      readerResizePendingSize = null;
+      return;
+    }
+    readerResizeRaf = requestAnimationFrame(applyReaderResize);
+  }
+
+  function bindReaderResizeTracking() {
+    clearReaderResizeTracking();
+    readerResizeSize = getReaderResizeSize();
+    readerResizeHandler = scheduleReaderResize;
+    window.addEventListener("resize", readerResizeHandler, { passive: true });
+    if (window.visualViewport) {
+      readerVisualViewport = window.visualViewport;
+      readerVisualViewport.addEventListener("resize", readerResizeHandler, {
+        passive: true,
+      });
+    }
+  }
 
   function clearReaderScrollTracking() {
     if (readerScrollRaf) {
@@ -1149,7 +1545,11 @@
       readerWheelHandler = (ev) => {
         if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
         ev.preventDefault();
-        applyHorizontalScrollForScreenDelta(ev.deltaY);
+        // 縦ホイールの下方向は論理的な次ページ。RTL/LTRでは
+        // scrollLeft と画面上の移動方向が反転するため、極性を分ける。
+        applyHorizontalScrollForScreenDelta(
+          isReaderLtr() ? -ev.deltaY : ev.deltaY
+        );
       };
       els.readerStage.addEventListener("wheel", readerWheelHandler, {
         passive: false,
@@ -1158,27 +1558,66 @@
   }
 
   /**
-   * 軸切替時に仮想化サイズと Observer の root を作り直す。現在ページは維持する。
+   * 現在ページへ揃える。CSS 反映後にサイズが変わるので rAF で追いピンする。
+   * DOM は捨てない（画像の作り直しは隙間・欠落・ページ飛びの原因）。
+   * @param {number} keepIndex
+   */
+  function pinCurrentReaderPage(keepIndex) {
+    const total = readerImages.length;
+    const gen = ++readerPinGen;
+    const pin = () => {
+      if (gen !== readerPinGen) return;
+      lastVisibleIndex = keepIndex;
+      refreshReaderSpacers();
+      scrollReaderToIndex(keepIndex);
+      enqueuePrefetchAround(keepIndex);
+      if (total) updateProgressLabel(keepIndex, total);
+    };
+    pin();
+    requestAnimationFrame(() => {
+      pin();
+      requestAnimationFrame(pin);
+    });
+  }
+
+  /**
+   * 軸切替時に Observer の root を作り直す。表示中の img は破棄しない。
    */
   function relayoutReaderForAxis() {
     if (els.readerView.hidden || !readerImages.length) return;
+    const keepIndex = lastVisibleIndex;
+    applyPageFitClass(getStoredPageFit());
+    clearPageSlotInlineSizes();
     pageAlongSizes = [];
-    winStart = 0;
-    winEnd = 0;
     if (pageObserver) {
       pageObserver.disconnect();
       pageObserver = null;
+      els.pages.querySelectorAll(".page").forEach((el) => {
+        delete el.dataset.observed;
+      });
     }
+    winStart = 0;
+    winEnd = 0;
     if (isReaderHorizontal()) {
       window.scrollTo({ top: 0, left: 0, behavior: "auto" });
     } else if (els.readerStage) {
       els.readerStage.scrollLeft = 0;
     }
-    rebuildReaderWindow(lastVisibleIndex, { force: true });
+    rebuildReaderWindow(keepIndex, { force: true });
     bindReaderScrollTracking();
-    scrollReaderToIndex(lastVisibleIndex);
-    enqueuePrefetchAround(lastVisibleIndex);
-    syncReaderProgressFromScroll();
+    pinCurrentReaderPage(keepIndex);
+  }
+
+  /**
+   * 横幅/縦幅合わせの切替。スクロール根は同じなので Observer も DOM も維持する。
+   */
+  function relayoutReaderForFit() {
+    if (els.readerView.hidden || !readerImages.length) return;
+    const keepIndex = lastVisibleIndex;
+    applyPageFitClass(getStoredPageFit());
+    clearPageSlotInlineSizes();
+    pageAlongSizes = [];
+    pinCurrentReaderPage(keepIndex);
   }
 
   /**
@@ -1201,6 +1640,45 @@
     relayoutReaderForAxis();
   }
 
+  /**
+   * 横幅/縦幅合わせを保存して適用する。リーダー表示中なら現在ページで再レイアウトする。
+   * @param {"width"|"height"} fit
+   */
+  function setPageFit(fit) {
+    const next =
+      RQ.normalizeReaderPageFit
+        ? RQ.normalizeReaderPageFit(fit)
+        : fit === "height"
+          ? "height"
+          : "width";
+    try {
+      localStorage.setItem(STORAGE_PAGE_FIT, next);
+    } catch (_) {
+      /* private mode 等 */
+    }
+    applyPageFitClass(next);
+    relayoutReaderForFit();
+  }
+
+  function relayoutReaderForDirection() {
+    if (els.readerView.hidden || !readerImages.length) return;
+    const keepIndex = lastVisibleIndex;
+    refreshReaderSpacers();
+    refreshReaderEndWidth();
+    pinCurrentReaderPage(keepIndex);
+  }
+
+  function setReadingDirection(direction) {
+    const next = direction === "ltr" ? "ltr" : "rtl";
+    try {
+      localStorage.setItem(STORAGE_READING_DIRECTION, next);
+    } catch (_) {
+      /* private mode 等 */
+    }
+    applyReaderDirectionClass(next);
+    relayoutReaderForDirection();
+  }
+
   function enqueuePrefetchAround(index) {
     const total = readerImages.length;
     const idxs = [index - 1, index, index + 1].filter(
@@ -1220,7 +1698,7 @@
    * 表示付近だけキュー経由で読み込む（同時 PAGE_LOAD_CONCURRENCY 枚）。
    * 全ページ一斉 src は conversionLimit を埋めるのでしない。
    * pageIndex が number なら保存進捗より優先（画像カードからの該当ページ）。
-   * 読み方向は localStorage。hash には載せない。
+   * 読み方向・合わせ軸は localStorage。hash には載せない。
    * @param {object} data
    * @param {number|null} [pageIndex]
    */
@@ -1260,17 +1738,13 @@
 
     rebuildReaderWindow(start, { force: true });
     bindReaderScrollTracking();
+    bindReaderResizeTracking();
 
     if (start <= 0) {
       enqueuePrefetchAround(0);
       if (isReaderHorizontal()) {
-        // 初回レイアウト前は stage 幅が 0 のことがある。rAF 2 回で右端（先頭）へ固定する。
-        const pin = () => scrollReaderToIndex(0);
-        pin();
-        requestAnimationFrame(() => {
-          pin();
-          requestAnimationFrame(pin);
-        });
+        // 初回の位置補正も、直後のキー操作があれば世代番号で取り消す。
+        pinCurrentReaderPage(0);
       }
       syncReaderProgressFromScroll();
       return;
@@ -1282,9 +1756,13 @@
     );
     let pending = prefetchIdx.length;
     let finished = false;
+    const resumeGen = readerPinGen;
     const finishResumeScroll = () => {
       if (finished) return;
       finished = true;
+      // 読み方向・合わせ方の切替やページ操作後に、古い非同期復帰を実行しない。
+      if (resumeGen !== readerPinGen) return;
+      window.clearTimeout(resumeScrollTimer);
       resumeScrollTimer = 0;
       scrollReaderToIndex(start);
       syncReaderProgressFromScroll();
@@ -1375,9 +1853,31 @@
       els.dirGrid.innerHTML = "";
       els.browseStatus.textContent = `読み込みに失敗しました: ${e.message}`;
       applyBrowseScroll(nextPath);
-    } finally {
+  } finally {
       if (seq === syncSeq) setLoadingOverlay(false);
     }
+  }
+
+  function openReaderSettings() {
+    const dialog = els.readerSettingsDialog;
+    if (!dialog || dialog.open) return;
+    syncReaderSettingsControls();
+    if (typeof dialog.showModal === "function") {
+      dialog.showModal();
+    } else {
+      dialog.setAttribute("open", "");
+    }
+    const focusTarget =
+      dialog.querySelector('input[type="radio"]:checked:not(:disabled)') ||
+      dialog.querySelector("button:not(:disabled)");
+    if (focusTarget) focusTarget.focus();
+  }
+
+  function closeReaderSettings() {
+    const dialog = els.readerSettingsDialog;
+    if (!dialog) return;
+    if (dialog.open && typeof dialog.close === "function") dialog.close();
+    else dialog.removeAttribute("open");
   }
 
   // サムネイル・テーマの復元（サムネイルは既定オフ＝軽量）
@@ -1412,11 +1912,37 @@
   els.btnCloseReader.addEventListener("click", () => {
     closeReaderToList();
   });
-  if (els.btnScrollAxis) {
-    els.btnScrollAxis.addEventListener("click", () => {
-      setScrollAxis(isReaderHorizontal() ? "vertical" : "horizontal");
+  if (els.btnReaderSettings) {
+    els.btnReaderSettings.addEventListener("click", openReaderSettings);
+  }
+  if (els.btnCloseReaderSettings) {
+    els.btnCloseReaderSettings.addEventListener("click", closeReaderSettings);
+  }
+  if (els.readerSettingsDialog) {
+    els.readerSettingsDialog.addEventListener("close", () => {
+      if (!els.readerView.hidden && els.btnReaderSettings) {
+        els.btnReaderSettings.focus();
+      }
+    });
+    els.readerSettingsDialog.addEventListener("click", (ev) => {
+      if (ev.target === els.readerSettingsDialog) closeReaderSettings();
     });
   }
+  readerSettingsRadios("readerScrollAxis").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (input.checked) setScrollAxis(input.value);
+    });
+  });
+  readerSettingsRadios("readerPageFit").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (input.checked) setPageFit(input.value);
+    });
+  });
+  readerSettingsRadios("readerDirection").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (input.checked) setReadingDirection(input.value);
+    });
+  });
 
   // hashchange / popstate の二重発火をまとめる（スマホの戻るスワイプ対策）
   let historySyncTimer = 0;
@@ -1458,9 +1984,14 @@
     );
   }
 
-  // Esc でリーダー終了。j/k・Space は次/前。横の左右矢印は右開き（左＝次）。
+  // Esc でリーダー終了。j/k・Space は次/前。左右矢印は開き方向に従う。
   window.addEventListener("keydown", (ev) => {
     if (els.readerView.hidden) return;
+    // native modal が開いている間は Escape を dialog のみへ渡し、
+    // reader のページ移動・終了処理へ到達させない。
+    if (els.readerSettingsDialog && els.readerSettingsDialog.open) {
+      return;
+    }
     if (ev.key === "Escape") {
       closeReaderToList();
       return;
@@ -1492,10 +2023,18 @@
     } else if (ev.key === "k" || ev.key === "ArrowUp") {
       delta = -1;
     } else if (ev.key === "ArrowRight") {
-      // 横は右開き: 右矢印は前ページ（右へ戻る）
-      delta = isReaderHorizontal() ? -1 : 1;
+      // 横は開き方向に合わせ、視覚的な左右キーだけ反転する。
+      delta = isReaderHorizontal()
+        ? isReaderLtr()
+          ? 1
+          : -1
+        : 1;
     } else if (ev.key === "ArrowLeft") {
-      delta = isReaderHorizontal() ? 1 : -1;
+      delta = isReaderHorizontal()
+        ? isReaderLtr()
+          ? -1
+          : 1
+        : -1;
     } else if (ev.key === " " || ev.key === "Spacebar") {
       delta = ev.shiftKey ? -1 : 1;
     } else {

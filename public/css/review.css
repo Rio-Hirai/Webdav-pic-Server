@@ -278,6 +278,164 @@ body.is-reading #app {
   margin-bottom: 1rem;
 }
 
+.browse-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.browse-search {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.browse-sort {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.browse-filters label,
+.browse-sort-label {
+  display: block;
+  margin-bottom: 0.4rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.browse-search-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.browse-filters input {
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+  background: var(--input-bg);
+  color: var(--ink);
+  font: inherit;
+}
+
+.browse-filters input {
+  flex: 1 1 180px;
+  width: 100%;
+}
+
+.browse-sort-buttons {
+  display: flex;
+  gap: 6px;
+}
+
+.browse-sort-buttons .btn {
+  min-width: 80px;
+}
+
+.browse-sort-buttons .btn[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+}
+
+.browse-filters .btn {
+  min-height: 44px;
+}
+
+.browse-filter-hint {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.modified-date {
+  display: block;
+  font-size: 0.75rem;
+}
+
+.browse-clear-icon {
+  display: none;
+}
+
+@media (max-width: 540px) {
+  .browse-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 8px;
+    margin-bottom: 0.5rem;
+  }
+
+  /* ラベルと説明は支援技術向けに残し、操作を2行に収める。 */
+  .browse-filters label,
+  .browse-sort-label,
+  .browse-filter-hint {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .browse-search-inputs {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .browse-filters input {
+    flex: 1 1 0;
+    width: 0;
+  }
+
+  .browse-filters .btn {
+    flex: 0 0 auto;
+    padding-inline: 0.7rem;
+  }
+
+  #browseClear {
+    width: 44px;
+    padding: 0;
+  }
+
+  .browse-clear-label { display: none; }
+  .browse-clear-icon { display: inline; font-size: 1.25rem; }
+
+  .list-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.25rem 0.5rem;
+  }
+
+  .list-row .card-title {
+    grid-column: 1 / -1;
+    display: block;
+    line-height: 1.5;
+    overflow: visible;
+    overflow-wrap: anywhere;
+    -webkit-line-clamp: unset;
+  }
+
+  .list-row .folder-kind { display: none; }
+
+  .modified-date {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 .meta,
 .status {
   color: var(--muted);
@@ -482,7 +640,18 @@ body.is-reading .loading-overlay-card {
   white-space: nowrap;
 }
 
-html:has(#readerSettingsDialog[open]) {
+button.reader-progress {
+  flex: 0 0 auto;
+  min-height: 2.35rem;
+  padding: 0 0.4rem;
+  color: inherit;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+html:has(#readerSettingsDialog[open]),
+html:has(#readerPageJumpDialog[open]) {
   overflow: hidden;
 }
 
@@ -512,6 +681,94 @@ html:has(#readerSettingsDialog[open]) {
   gap: 0.9rem;
   min-width: 0;
   padding: 1rem;
+}
+
+.reader-page-jump-form {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.reader-page-jump-form output {
+  font-size: 1.05rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.reader-page-jump-form input[type="range"] {
+  width: 100%;
+  min-height: 2.6rem;
+  margin: 0;
+  accent-color: #e07a4a;
+  cursor: pointer;
+}
+
+.reader-page-jump-adjust {
+  display: flex;
+  gap: 0.55rem;
+}
+
+.reader-page-jump-adjust .btn {
+  flex: 1 1 0;
+  min-height: 2.6rem;
+  padding-inline: 0.55rem;
+}
+
+.reader-page-jump-adjust .btn:disabled {
+  cursor: default;
+  opacity: 0.42;
+  transform: none;
+}
+
+.reader-page-jump-form details {
+  min-width: 0;
+  border-top: 1px solid rgba(243, 239, 232, 0.14);
+  padding-top: 0.65rem;
+}
+
+.reader-page-jump-form summary {
+  min-height: 2.35rem;
+  padding: 0.35rem 0;
+  color: rgba(243, 239, 232, 0.82);
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.reader-page-direct-entry {
+  display: grid;
+  gap: 0.45rem;
+  padding-top: 0.45rem;
+}
+
+.reader-page-jump-form label {
+  min-height: 2.35rem;
+  padding: 0.35rem 0;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.reader-page-jump-form input[type="number"] {
+  width: 100%;
+  min-height: 2.6rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid rgba(243, 239, 232, 0.25);
+  border-radius: 8px;
+  background: #2a2622;
+  color: #f3efe8;
+  font: inherit;
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.reader-page-jump-total {
+  margin: 0;
+  color: rgba(243, 239, 232, 0.62);
+  font-size: 0.82rem;
+}
+
+.reader-page-jump-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 0.15rem;
 }
 
 .reader-settings-head {
@@ -773,7 +1030,7 @@ body.is-reading.is-reader-horizontal .page {
   direction: ltr;
 }
 
-/* 横幅合わせ: 1ページ＝ステージ幅。画像は枠内 contain */
+/* 横幅合わせ: 通常は1ページ＝ステージ幅。 */
 body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page {
   flex: 0 0 100vw;
   width: 100vw;
@@ -816,6 +1073,35 @@ body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot.error
   min-width: 0;
   width: 100%;
   height: 100%;
+}
+
+/* スマホ横向きでは高さで画像が縮むため、枠も画像幅へ縮めて隣ページと連続させる。 */
+@media (orientation: landscape) and (max-height: 600px) {
+  body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page {
+    flex: 0 0 auto;
+    width: max-content;
+    max-width: none;
+    min-width: 0;
+    align-items: stretch;
+    justify-content: flex-start;
+  }
+
+  body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot {
+    width: max-content;
+    max-width: none;
+    display: block;
+  }
+
+  body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot img {
+    display: block;
+    height: 100%;
+    max-width: 100cqw;
+  }
+
+  body.is-reading.is-reader-horizontal:not(.is-reader-fit-height) .page-slot.error {
+    min-width: 20vw;
+    width: auto;
+  }
 }
 
 /*

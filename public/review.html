@@ -83,7 +83,28 @@
 
     <main id="app">
       <section id="browseView" class="view">
-        <p class="status" id="browseStatus"></p>
+        <form id="browseFilters" class="browse-filters" role="search" aria-label="フォルダ検索">
+          <div class="browse-search">
+            <label for="browseQuery">フォルダ名を検索</label>
+            <div class="browse-search-inputs">
+              <input id="browseQuery" type="search" placeholder="フォルダ名を検索" aria-describedby="browseFilterHint" />
+              <button type="submit" class="btn">検索</button>
+              <button type="button" class="btn ghost" id="browseClear" aria-label="クリア" title="検索をクリア">
+                <span class="browse-clear-label">クリア</span>
+                <span class="browse-clear-icon" aria-hidden="true">×</span>
+              </button>
+            </div>
+          </div>
+          <div class="browse-sort">
+            <span id="browseSortLabel" class="browse-sort-label">並べ替え</span>
+            <div id="browseSort" class="browse-sort-buttons" role="group" aria-labelledby="browseSortLabel" aria-describedby="browseFilterHint">
+              <button type="button" class="btn" id="browseSortName" data-sort-key="name" aria-pressed="true">名前 ↑</button>
+              <button type="button" class="btn" id="browseSortDate" data-sort-key="mtime" aria-pressed="false">日付</button>
+            </div>
+          </div>
+          <p id="browseFilterHint" class="browse-filter-hint">対象は直下のフォルダ名です。更新日はフォルダ自身の更新日時です。</p>
+        </form>
+        <p class="status" id="browseStatus" role="status" aria-live="polite"></p>
         <div class="grid" id="dirGrid"></div>
       </section>
 
@@ -99,7 +120,14 @@
             <span class="icon-glyph" aria-hidden="true">←</span>
           </button>
           <span class="reader-title" id="readerTitle"></span>
-          <span class="reader-progress" id="readerProgress">0 / 0</span>
+          <button
+            type="button"
+            class="btn ghost reader-progress"
+            id="readerProgress"
+            title="ページへ移動"
+            aria-label="ページへ移動"
+            aria-haspopup="dialog"
+          >0 / 0</button>
           <button
             type="button"
             class="btn ghost reader-settings-btn"
@@ -169,6 +197,71 @@
                 横読みのときに変更できます。
               </p>
             </fieldset>
+          </div>
+        </dialog>
+        <dialog
+          id="readerPageJumpDialog"
+          class="reader-settings-dialog reader-page-jump-dialog"
+          aria-labelledby="readerPageJumpTitle"
+        >
+          <div class="reader-settings-panel">
+            <div class="reader-settings-head">
+              <h2 id="readerPageJumpTitle">ページへ移動</h2>
+              <button
+                type="button"
+                class="btn ghost icon-btn"
+                id="btnCloseReaderPageJump"
+                title="閉じる"
+                aria-label="閉じる"
+              >×</button>
+            </div>
+            <form id="readerPageJumpForm" class="reader-page-jump-form">
+              <label for="readerPageSlider">選択ページ</label>
+              <output id="readerPageJumpValue" for="readerPageSlider">0 / 0</output>
+              <input
+                id="readerPageSlider"
+                type="range"
+                min="1"
+                max="1"
+                step="1"
+                value="1"
+                aria-label="ページ番号"
+                aria-valuetext="1 / 0"
+              />
+              <div class="reader-page-jump-adjust" aria-label="前後1ページ調整">
+                <button
+                  type="button"
+                  class="btn ghost"
+                  id="btnReaderPageBack"
+                  aria-label="1ページ戻す"
+                >−1ページ</button>
+                <button
+                  type="button"
+                  class="btn ghost"
+                  id="btnReaderPageForward"
+                  aria-label="1ページ進める"
+                >＋1ページ</button>
+              </div>
+              <p class="reader-page-jump-total" id="readerPageJumpTotal"></p>
+              <details id="readerPageDirectEntry">
+                <summary>番号を直接入力</summary>
+                <div class="reader-page-direct-entry">
+                  <label for="readerPageNumber">ページ番号</label>
+                  <input
+                    id="readerPageNumber"
+                    type="number"
+                    inputmode="numeric"
+                    required
+                    min="1"
+                    aria-describedby="readerPageJumpTotal"
+                    step="1"
+                  />
+                </div>
+              </details>
+              <div class="reader-page-jump-actions">
+                <button type="submit" class="btn primary">移動</button>
+              </div>
+            </form>
           </div>
         </dialog>
       </section>

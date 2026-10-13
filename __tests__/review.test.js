@@ -247,4 +247,133 @@ describe("browseDirectory", () => {
     expect(data.dirs).toHaveLength(100);
     expect(data.dirs[0].name).toBe("folder-000");
   });
+
+  test("検索は直下の名前を NFKC・小文字化・trim してから行い、検索後に上限を適用する", async () => {
+    fs.mkdirSync(path.join(tmpRoot, "cat", "Ｆｏｏ２"));
+    fs.mkdirSync(path.join(tmpRoot, "cat", "foo10"));
+    fs.mkdirSync(path.join(tmpRoot, "cat", "other"));
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      query: " ＦＯＯ ",
+      sort: "name-desc",
+      maxList: 1,
+    });
+    expect(data.dirCount).toBe(5);
+    expect(data.matchedDirCount).toBe(2);
+    expect(data.dirTruncated).toBe(true);
+    expect(data.dirs.map((d) => d.name)).toEqual(["foo10"]);
+  });
+
+  test("空検索は全直下ディレクトリに一致し、名前昇順を維持する", async () => {
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      query: "   ",
+      sort: "name-asc",
+    });
+    expect(data.matchedDirCount).toBe(data.dirCount);
+    expect(data.dirTruncated).toBe(false);
+    expect(data.dirs.map((d) => d.name)).toEqual(["empty-dir", "work"]);
+  });
+
+  test("mtime の昇降順は同時刻を自然名前順、不明値を末尾にする", async () => {
+    const early = path.join(tmpRoot, "cat", "early2");
+    const earlyTie = path.join(tmpRoot, "cat", "early10");
+    const late = path.join(tmpRoot, "cat", "late");
+    const broken = path.join(tmpRoot, "cat", "broken");
+    for (const dir of [early, earlyTie, late, broken]) fs.mkdirSync(dir);
+    const atEarly = new Date("2020-01-01T00:00:00Z");
+    const atLate = new Date("2022-01-01T00:00:00Z");
+    const atOld = new Date("2019-01-01T00:00:00Z");
+    fs.utimesSync(early, atEarly, atEarly);
+    fs.utimesSync(earlyTie, atEarly, atEarly);
+    fs.utimesSync(late, atLate, atLate);
+    fs.utimesSync(path.join(tmpRoot, "cat", "empty-dir"), atOld, atOld);
+    fs.utimesSync(path.join(tmpRoot, "cat", "work"), atOld, atOld);
+
+    const originalStat = fs.promises.stat;
+    const statSpy = jest
+      .spyOn(fs.promises, "stat")
+      .mockImplementation(async (target) => {
+        if (path.basename(String(target)) === "broken") {
+          throw new Error("stat failed");
+        }
+        return originalStat.call(fs.promises, target);
+      });
+    try {
+      const desc = await browseDirectory({
+        rootPath: tmpRoot,
+        relPath: "cat",
+        sort: "mtime-desc",
+      });
+      expect(desc.dirs.map((d) => d.name)).toEqual([
+        "late",
+        "early2",
+        "early10",
+        "empty-dir",
+        "work",
+        "broken",
+      ]);
+      expect(desc.dirs.find((d) => d.name === "broken").mtimeMs).toBeNull();
+
+      clearBrowseCache();
+      const asc = await browseDirectory({
+        rootPath: tmpRoot,
+        relPath: "cat",
+        sort: "mtime-asc",
+      });
+      expect(asc.dirs.map((d) => d.name)).toEqual([
+        "empty-dir",
+        "work",
+        "early2",
+        "early10",
+        "late",
+        "broken",
+      ]);
+    } finally {
+      statSpy.mockRestore();
+    }
+  });
+
+  test("検索語とソート値はキャッシュ条件を分離し、不正ソートは名前昇順へ戻す", async () => {
+    const all = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      sort: "not-a-sort",
+    });
+    const filtered = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      query: "work",
+      sort: "name-asc",
+    });
+    expect(all.dirs.map((d) => d.name)).toEqual(["empty-dir", "work"]);
+    expect(filtered.dirs.map((d) => d.name)).toEqual(["work"]);
+    expect(filtered).not.toBe(all);
+
+    const descending = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      sort: "name-desc",
+    });
+    expect(descending.dirs.map((d) => d.name)).toEqual(["work", "empty-dir"]);
+    expect(descending).not.toBe(all);
+  });
+
+  test("ディレクトリ検索やソートが images の自然順と内容を変えない", async () => {
+    fs.writeFileSync(path.join(tmpRoot, "cat", "cover10.jpg"), "10");
+    fs.writeFileSync(path.join(tmpRoot, "cat", "cover2.jpg"), "2");
+    const data = await browseDirectory({
+      rootPath: tmpRoot,
+      relPath: "cat",
+      query: "missing",
+      sort: "mtime-desc",
+    });
+    expect(data.images.map((image) => image.name)).toEqual([
+      "cover2.jpg",
+      "cover10.jpg",
+    ]);
+    expect(data.dirs).toEqual([]);
+  });
 });

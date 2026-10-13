@@ -34,6 +34,14 @@ const REVIEW_COVER_MAX_PX = 240;
 /** 画像は読み進め用に返す。極端に多い場合のみ打ち切り（UI/JSON 肥大化防止） */
 const IMAGE_HARD_CAP = 5000;
 
+/** browse のディレクトリ並び替えで受け付ける値。 */
+const BROWSE_SORTS = new Set([
+  "name-asc",
+  "name-desc",
+  "mtime-desc",
+  "mtime-asc",
+]);
+
 /**
  * 画像名配列を cap 件に切り、打ち切りフラグを付ける。
  * @param {string[]} sortedImages
@@ -86,6 +94,37 @@ function naturalSortNames(names) {
     if (ka > kb) return 1;
     return a.localeCompare(b, "ja");
   });
+}
+
+/**
+ * 作品フォルダ検索用の正規化。検索対象と同じ NFKC / 小文字化を適用する。
+ * @param {unknown} query
+ * @returns {string}
+ */
+function normalizeBrowseQuery(query) {
+  return String(query == null ? "" : query)
+    .normalize("NFKC")
+    .toLowerCase()
+    .trim();
+}
+
+/**
+ * 不正なソート値は既定の名前昇順へ戻す。
+ * @param {unknown} sort
+ * @returns {"name-asc"|"name-desc"|"mtime-desc"|"mtime-asc"}
+ */
+function normalizeBrowseSort(sort) {
+  const value = sort == null ? "name-asc" : String(sort);
+  return BROWSE_SORTS.has(value) ? value : "name-asc";
+}
+
+/** 自然名前順（昇順）の比較。 */
+function compareNaturalNames(a, b) {
+  const ka = naturalSortKey(a);
+  const kb = naturalSortKey(b);
+  if (ka < kb) return -1;
+  if (ka > kb) return 1;
+  return a.localeCompare(b, "ja");
 }
 
 /**
@@ -168,9 +207,10 @@ async function listDirectImagesAndDirs(abs) {
  * @param {string} parentAbs
  * @param {string} currentRel
  * @param {string} name
+ * @param {number|null|undefined} [mtimeMs]
  * @returns {Promise<object>}
  */
-async function coverInfoForChild(parentAbs, currentRel, name) {
+async function coverInfoForChild(parentAbs, currentRel, name, mtimeMs) {
   const childRel = currentRel ? `${currentRel}/${name}` : name;
   let childImageCount = 0;
   let coverUrl = null;
@@ -198,7 +238,7 @@ async function coverInfoForChild(parentAbs, currentRel, name) {
   } catch (_) {
     /* 子を読めなくても一覧自体は返す */
   }
-  return {
+  const result = {
     name,
     type: "dir",
     path: childRel,
@@ -206,6 +246,8 @@ async function coverInfoForChild(parentAbs, currentRel, name) {
     coverUrl,
     readable: childImageCount > 0,
   };
+  if (mtimeMs !== undefined) result.mtimeMs = mtimeMs;
+  return result;
 }
 
 /**
@@ -258,10 +300,27 @@ function isImageName(name) {
  * @param {string} relPath
  * @param {boolean} includeCovers
  * @param {number} maxList
+ * @param {string} query
+ * @param {string} sort
  * @returns {string}
  */
-function browseCacheKey(rootPath, relPath, includeCovers, maxList) {
-  return `${rootPath}\0${relPath || ""}\0${includeCovers ? "1" : "0"}\0${maxList}`;
+function browseCacheKey(
+  rootPath,
+  relPath,
+  includeCovers,
+  maxList,
+  query,
+  sort
+) {
+  // 区切り文字を含むパスや検索語でも衝突しないよう、各条件を JSON で保持する。
+  return JSON.stringify([
+    String(rootPath),
+    relPath || "",
+    Boolean(includeCovers),
+    maxList,
+    normalizeBrowseQuery(query),
+    normalizeBrowseSort(sort),
+  ]);
 }
 
 /**
@@ -310,6 +369,8 @@ function clearBrowseCache() {
  * @param {string} [opts.relPath=""]
  * @param {number} [opts.maxList=1280]
  * @param {boolean} [opts.includeCovers=false]
+ * @param {string} [opts.query=""] - 直下ディレクトリ名の部分検索語
+ * @param {string} [opts.sort="name-asc"] - ディレクトリの並び順
  * @returns {Promise<object>}
  */
 async function browseDirectoryUncached({
@@ -317,6 +378,8 @@ async function browseDirectoryUncached({
   relPath = "",
   maxList = 1280,
   includeCovers = false,
+  query = "",
+  sort = "name-asc",
 }) {
   const abs = resolveUnderRoot(rootPath, relPath);
   if (!abs) {
@@ -340,7 +403,55 @@ async function browseDirectoryUncached({
   }
 
   const listed = await listDirectImagesAndDirs(abs);
-  const sortedDirs = listed.dirs.slice(0, maxList);
+  const normalizedQuery = normalizeBrowseQuery(query);
+  const normalizedSort = normalizeBrowseSort(sort);
+  const dirCount = listed.dirs.length;
+  const matchedDirs = normalizedQuery
+    ? listed.dirs.filter((name) =>
+        normalizeBrowseQuery(name).includes(normalizedQuery)
+      )
+    : listed.dirs.slice();
+
+  let orderedDirs;
+  if (normalizedSort === "name-asc") {
+    // listDirectImagesAndDirs が既に自然順なので、検索で絞った順序をそのまま使う。
+    orderedDirs = matchedDirs;
+  } else if (normalizedSort === "name-desc") {
+    orderedDirs = [...matchedDirs].reverse();
+  } else {
+    const statLimit = pLimit(SYMLINK_STAT_CONCURRENCY);
+    const withMtime = await Promise.all(
+      matchedDirs.map((name) =>
+        statLimit(async () => {
+          let mtimeMs = null;
+          try {
+            const childSt = await fs.promises.stat(path.join(abs, name));
+            if (Number.isFinite(childSt.mtimeMs)) {
+              mtimeMs = childSt.mtimeMs;
+            }
+          } catch (_) {
+            // 読めないフォルダは日時不明として並びの末尾に置く。
+          }
+          return { name, mtimeMs };
+        })
+      )
+    );
+    withMtime.sort((a, b) => {
+      const aUnknown = a.mtimeMs == null;
+      const bUnknown = b.mtimeMs == null;
+      if (aUnknown !== bUnknown) return aUnknown ? 1 : -1;
+      if (!aUnknown && a.mtimeMs !== b.mtimeMs) {
+        return normalizedSort === "mtime-asc"
+          ? a.mtimeMs - b.mtimeMs
+          : b.mtimeMs - a.mtimeMs;
+      }
+      return compareNaturalNames(a.name, b.name);
+    });
+    orderedDirs = withMtime;
+  }
+
+  const selectedDirs = orderedDirs.slice(0, maxList);
+  const dirTruncated = matchedDirs.length > selectedDirs.length;
   const sortedImages = listed.imageNames;
   const capped = applyImageCap(sortedImages);
   const cappedImages = capped.names;
@@ -355,19 +466,31 @@ async function browseDirectoryUncached({
   if (includeCovers) {
     const coverLimit = pLimit(COVER_READ_CONCURRENCY);
     dirEntries = await Promise.all(
-      sortedDirs.map((name) =>
-        coverLimit(() => coverInfoForChild(abs, currentRel, name))
+      selectedDirs.map((entry) =>
+        coverLimit(() =>
+          coverInfoForChild(
+            abs,
+            currentRel,
+            typeof entry === "string" ? entry : entry.name,
+            typeof entry === "string" ? undefined : entry.mtimeMs
+          )
+        )
       )
     );
   } else {
-    dirEntries = sortedDirs.map((name) => ({
-      name,
-      type: "dir",
-      path: currentRel ? `${currentRel}/${name}` : name,
-      imageCount: 0,
-      coverUrl: null,
-      readable: false,
-    }));
+    dirEntries = selectedDirs.map((entry) => {
+      const name = typeof entry === "string" ? entry : entry.name;
+      const result = {
+        name,
+        type: "dir",
+        path: currentRel ? `${currentRel}/${name}` : name,
+        imageCount: 0,
+        coverUrl: null,
+        readable: false,
+      };
+      if (typeof entry !== "string") result.mtimeMs = entry.mtimeMs;
+      return result;
+    });
   }
 
   const images = cappedImages.map((name) => {
@@ -385,6 +508,9 @@ async function browseDirectoryUncached({
     parent: parentRel,
     name: currentRel === "" ? "" : path.posix.basename(currentRel),
     dirs: dirEntries,
+    dirCount,
+    matchedDirCount: matchedDirs.length,
+    dirTruncated,
     images,
     imageCount: capped.imageCount,
     imageTruncated: capped.imageTruncated,
@@ -403,6 +529,8 @@ async function browseDirectoryUncached({
  * @param {number} [opts.maxList=1280] - ディレクトリ名の上限（MAX_LIST 相当）
  * @param {boolean} [opts.includeCovers=false] - true のとき子フォルダを読んで表紙 URL / 枚数を付与。
  *   大量カテゴリでは子 readdir が重いため、サムネイルなし UI では false を推奨。
+ * @param {string} [opts.query=""] - 直下ディレクトリ名の部分検索語
+ * @param {string} [opts.sort="name-asc"] - name-asc/name-desc/mtime-desc/mtime-asc
  * @returns {Promise<object>} browse 結果 JSON
  */
 async function browseDirectory({
@@ -410,8 +538,17 @@ async function browseDirectory({
   relPath = "",
   maxList = 1280,
   includeCovers = false,
+  query = "",
+  sort = "name-asc",
 }) {
-  const key = browseCacheKey(rootPath, relPath, includeCovers, maxList);
+  const key = browseCacheKey(
+    rootPath,
+    relPath,
+    includeCovers,
+    maxList,
+    query,
+    sort
+  );
   const cached = getBrowseCache(key);
   if (cached) return cached;
 
@@ -420,6 +557,8 @@ async function browseDirectory({
     relPath,
     maxList,
     includeCovers,
+    query,
+    sort,
   });
   setBrowseCache(key, data);
   return data;
@@ -429,6 +568,8 @@ module.exports = {
   REVIEW_IMAGE_EXTS,
   naturalSortKey,
   naturalSortNames,
+  normalizeBrowseQuery,
+  normalizeBrowseSort,
   toUrlPath,
   resolveUnderRoot,
   toRelPath,

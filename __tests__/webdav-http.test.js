@@ -275,4 +275,33 @@ describe("WebDAV HTTP regression", () => {
     expect(stale.headers["content-range"]).toBeUndefined();
     expect(stale.body).toEqual(original.body);
   });
+
+  test("review browse HTTP は検索語・ソート・サムネイル指定を一覧へ渡す", async () => {
+    const category = path.join(fixtureRoot, "browse-fixture");
+    fs.mkdirSync(category);
+    for (const name of ["作品2", "作品10", "other"]) {
+      const dir = path.join(category, name);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, "01.jpg"), "fixture");
+      const time = new Date(name === "作品2" ? "2025-01-01" : "2024-01-01");
+      fs.utimesSync(dir, time, time);
+    }
+    const params = new URLSearchParams({ path: "browse-fixture", q: "作品", sort: "name-desc", thumbs: "1" });
+    const response = await request(port, "GET", `/review/api/browse?${params}`, "identity");
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("application/json");
+    expect(response.headers["cache-control"]).toBe("no-store");
+    const data = JSON.parse(response.body.toString("utf8"));
+    expect(data.dirs.map((entry) => entry.name)).toEqual(["作品10", "作品2"]);
+    expect(data.dirCount).toBe(3);
+    expect(data.matchedDirCount).toBe(2);
+    expect(data.dirs.every((entry) => entry.coverUrl && entry.readable)).toBe(true);
+
+    params.set("sort", "mtime-desc");
+    const modified = await request(port, "GET", `/review/api/browse/?${params}`, "identity");
+    expect(modified.statusCode).toBe(200);
+    const sorted = JSON.parse(modified.body.toString("utf8"));
+    expect(sorted.dirs.map((entry) => entry.name)).toEqual(["作品2", "作品10"]);
+    expect(sorted.dirs[0].mtimeMs).toBeGreaterThan(sorted.dirs[1].mtimeMs);
+  });
 });

@@ -779,6 +779,8 @@ function startWebDAV(activeCacheDir) {
                   );
                   const params = new URLSearchParams(rawQuery);
                   const rel = params.get("path") || "";
+                  const query = params.get("q") || "";
+                  const sort = params.get("sort") || "name-asc";
                   // thumbs=1 のときだけ表紙探索（子 readdir）。既定はオフで軽量一覧。
                   const includeCovers =
                     params.get("thumbs") === "1" ||
@@ -788,6 +790,8 @@ function startWebDAV(activeCacheDir) {
                     relPath: rel,
                     maxList: getMaxList(),
                     includeCovers,
+                    query,
+                    sort,
                   });
                   res.writeHead(200, {
                     "Content-Type": "application/json; charset=utf-8",

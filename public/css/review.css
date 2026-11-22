@@ -621,6 +621,10 @@ body.is-reading .loading-overlay-card {
   color: #f3efe8;
 }
 
+.reader-bar[hidden] {
+  display: none;
+}
+
 .reader-bar .btn.ghost {
   color: #f3efe8;
   border-color: rgba(255, 255, 255, 0.18);
@@ -972,6 +976,11 @@ body.is-reading.is-reader-horizontal .reader-truncate {
 
 .reader-stage {
   min-width: 0;
+  transition: translate 160ms ease-out;
+}
+
+.reader-stage.is-swipe-dragging {
+  transition: none;
 }
 
 body.is-reading.is-reader-horizontal .reader-stage {
@@ -1296,7 +1305,8 @@ body.is-reading.is-reader-horizontal .reader-end:not([hidden]) {
     scroll-behavior: auto;
   }
   .card,
-  .btn {
+  .btn,
+  .reader-stage {
     transition: none;
   }
   .card {

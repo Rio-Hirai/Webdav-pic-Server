@@ -108,6 +108,16 @@
   const READER_VIRT_THRESHOLD = 80;
   /** 仮想化時、現在ページ前後に残す枚数 */
   const READER_WINDOW_RADIUS = 16;
+  const READER_SWIPE_CLOSE_DISTANCE = 110;
+  const READER_TOUCH_MOVE_DISTANCE = 8;
+  const READER_SWIPE_VERTICAL_RATIO = 1.25;
+  const READER_TAP_MAX_DURATION = 350;
+  const READER_TAP_SCROLL_PAUSE = 100;
+  const readerMobileLayout = window.matchMedia(
+    "(max-width: 640px), (orientation: landscape) and (max-height: 600px)"
+  );
+  let readerTouch = null;
+  let lastReaderScrollAt = -Infinity;
   const RQ = typeof ReviewLoadQueue !== "undefined" ? ReviewLoadQueue : {};
   /** @type {AbortController | null} */
   let browseAbort = null;
@@ -420,7 +430,7 @@
   }
 
   /**
-   * リーダー終了（「一覧へ」・Esc 共通）。
+   * リーダー終了（「一覧へ」・Esc・下スワイプ共通）。
    * フォルダから自動突入したときは history.back() で戻るスワイプと同じ動作にする。
    */
   function closeReaderToList() {
@@ -436,6 +446,107 @@
         ? current.parent
         : parentPathOf(parseHash().path);
     navigate("browse", parent, { restoreScroll: true });
+  }
+
+  function resetReaderTouch() {
+    if (readerTouch?.dragging) {
+      els.readerStage.classList.remove("is-swipe-dragging");
+      els.readerStage.style.removeProperty("translate");
+    }
+    readerTouch = null;
+  }
+
+  function canSwipeCloseReader(gesture) {
+    if (isReaderHorizontal()) {
+      // 横スクロールが始まったジェスチャーはページ送りとして扱う。
+      if (gesture && Math.abs(els.readerStage.scrollLeft - gesture.scrollAlong) > 2) return false;
+    } else if (window.scrollY > 1) {
+      // 縦読みでは先頭へ戻るスクロールを優先する。
+      return false;
+    }
+    return readerMobileLayout.matches &&
+      (window.visualViewport?.scale ?? 1) <= 1.01;
+  }
+
+  function startReaderTouch(ev) {
+    resetReaderTouch();
+    if (
+      ev.touches.length !== 1 ||
+      els.readerView.hidden ||
+      !els.loadingOverlay.hidden ||
+      !els.pages.contains(ev.target) ||
+      !ev.target.matches(".page-slot.is-loaded img")
+    ) return;
+
+    const touch = ev.touches[0];
+    const startAt = performance.now();
+    readerTouch = {
+      id: touch.identifier,
+      x: touch.clientX,
+      y: touch.clientY,
+      scrollAlong: getReaderScrollAlong(),
+      startAt,
+      canTap: startAt - lastReaderScrollAt >= READER_TAP_SCROLL_PAUSE,
+      canSwipe: canSwipeCloseReader(),
+      dragging: false,
+    };
+  }
+
+  function moveReaderTouch(ev) {
+    const gesture = readerTouch;
+    if (!gesture) return;
+    const touch = ev.touches[0];
+    if (ev.touches.length !== 1 || touch.identifier !== gesture.id) {
+      resetReaderTouch();
+      return;
+    }
+    const dx = Math.abs(touch.clientX - gesture.x);
+    const dy = touch.clientY - gesture.y;
+    if (!gesture.dragging && Math.max(dx, Math.abs(dy)) < READER_TOUCH_MOVE_DISTANCE) return;
+    if (!gesture.canSwipe || (!ev.cancelable && !isReaderHorizontal()) || !canSwipeCloseReader(gesture)) {
+      resetReaderTouch();
+      return;
+    }
+    if (!gesture.dragging) {
+      if (dy <= dx * READER_SWIPE_VERTICAL_RATIO) {
+        resetReaderTouch();
+        return;
+      }
+      gesture.dragging = true;
+      els.readerStage.classList.add("is-swipe-dragging");
+    }
+    // 横読みは touch-action: pan-x なので、キャンセル不可の縦移動にも追従できる。
+    if (ev.cancelable) ev.preventDefault();
+    const offset = Math.min(160, Math.max(0, dy * 0.75));
+    els.readerStage.style.translate = `0 ${offset}px`;
+  }
+
+  function endReaderTouch(ev) {
+    const gesture = readerTouch;
+    if (!gesture) return;
+    resetReaderTouch();
+    const touch = ev.changedTouches[0];
+    if (ev.touches.length || touch.identifier !== gesture.id) return;
+    const dx = Math.abs(touch.clientX - gesture.x);
+    const dy = touch.clientY - gesture.y;
+    if (gesture.dragging) {
+      if (dy >= READER_SWIPE_CLOSE_DISTANCE && dy > dx * READER_SWIPE_VERTICAL_RATIO &&
+          canSwipeCloseReader(gesture)) {
+        closeReaderToList();
+      }
+      return;
+    }
+    if (
+      gesture.canTap &&
+      performance.now() - gesture.startAt <= READER_TAP_MAX_DURATION &&
+      Math.max(dx, Math.abs(dy)) < READER_TOUCH_MOVE_DISTANCE &&
+      lastReaderScrollAt <= gesture.startAt &&
+      Math.abs(getReaderScrollAlong() - gesture.scrollAlong) <= 1
+    ) {
+      // メニュー表示後、同じ位置のボタンに合成 click が届くのを防ぐ。
+      if (ev.cancelable) ev.preventDefault();
+      toggleReaderBar();
+    }
   }
 
   function escapeHtml(s) {
@@ -512,6 +623,7 @@
   function showReader() {
     els.browseView.hidden = true;
     els.readerView.hidden = false;
+    els.readerBar.hidden = false;
     document.body.classList.add("is-reading");
     applyScrollAxisClass(getStoredScrollAxis());
     applyPageFitClass(getStoredPageFit());
@@ -756,6 +868,8 @@
   }
 
   function destroyReader() {
+    resetReaderTouch();
+    lastReaderScrollAt = -Infinity;
     if (resumeScrollTimer) {
       window.clearTimeout(resumeScrollTimer);
       resumeScrollTimer = 0;
@@ -987,6 +1101,26 @@
       return isReaderLtr() ? rect.left + 4 : rect.right - 4;
     }
     return ((els.readerBar && els.readerBar.offsetHeight) || 0) + 4;
+  }
+
+  function toggleReaderBar() {
+    syncReaderProgressFromScroll();
+    const anchor = captureReaderAnchor();
+    const size = anchor.element ? pageAlongSize(anchor.element) : 0;
+    // 縦幅合わせで画像が伸縮しても、ページ内の同じ位置を表示する。
+    const offsetRatio = size > 0 ? (anchor.edge - readerViewportAnchor()) / size : 0;
+
+    els.readerBar.hidden = !els.readerBar.hidden;
+    applyPageFitClass(getStoredPageFit());
+    clearPageSlotInlineSizes();
+    pageAlongSizes = [];
+    refreshReaderSpacers();
+    refreshReaderEndWidth();
+    if (anchor.element) {
+      anchor.edge = readerViewportAnchor() + offsetRatio * pageAlongSize(anchor.element);
+      restoreReaderAnchor(anchor);
+    }
+    syncReaderProgressFromScroll();
   }
 
   function readerPageGap() {
@@ -1589,6 +1723,7 @@
   function bindReaderScrollTracking() {
     clearReaderScrollTracking();
     readerScrollHandler = () => {
+      lastReaderScrollAt = performance.now();
       if (readerScrollRaf) return;
       readerScrollRaf = requestAnimationFrame(() => {
         readerScrollRaf = 0;
@@ -2116,6 +2251,12 @@
   els.btnCloseReader.addEventListener("click", () => {
     closeReaderToList();
   });
+  // 画像の外に置いた2本目の指でも追従を中断する。
+  document.addEventListener("touchstart", startReaderTouch, { capture: true, passive: true });
+  // ブラウザーがタッチ開始時にスクロール処理を決める前から登録する。
+  els.readerStage.addEventListener("touchmove", moveReaderTouch, { passive: false });
+  els.readerStage.addEventListener("touchend", endReaderTouch, { passive: false });
+  els.readerStage.addEventListener("touchcancel", resetReaderTouch, { passive: true });
   if (els.btnReaderSettings) {
     els.btnReaderSettings.addEventListener("click", openReaderSettings);
   }

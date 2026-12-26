@@ -8,6 +8,7 @@
 - 既存変更を保持する。Gitがあれば作業前にstatusを確認し、新規ファイルと無視設定も確認する。
 - `.cursor/`は参照専用。変更・削除・移動・同期をしない。Cursor用のモデル選択や書込先をCodexへ引き継がない。
 - [モデル運用](rules/model-routing.md)を適用する。選択中モードに従って独立作業の委譲または専門担当への相談を行う。
+- システム改修時は毎回、[設計書・仕様書の索引](../docs/system/README.md)で対象を選び、[更新手順](../docs/system/README.md#改修時の更新手順)に従って実装と同じ作業内で関連文書も更新する。明示依頼を待たず、完了前に[文書と実装の照合](rules/validation.md#改修時の文書確認)まで行う。
 - 初回のコード調査では[構成](rules/project-overview.md)、変更時には[検証方針](rules/validation.md)の該当部分を読む。
 - 委譲するときは[委譲Skill](skills/codex-cost-aware-delegation/SKILL.md)を読む。固有Skillは下の索引から必要なものだけ読み、全Skillを毎回読み込まない。
 

@@ -1,5 +1,7 @@
 # WebDAV 画像変換サーバー
 
+開発・保守には [設計書・仕様書の索引](docs/system/README.md) を参照してください。機能ごとの実装とテスト、[設定キー早見表](docs/system/config-reference.md)、[実書庫を使わない検証手順](docs/system/verification.md) をまとめています。
+
 ## 目次
 
 - [概要](#概要)

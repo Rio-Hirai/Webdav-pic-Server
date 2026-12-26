@@ -58,6 +58,30 @@ describe("createPageLoadQueue", () => {
     expect(order).toEqual(["hold", "urgent", "normal"]);
   });
 
+  test("移動元の通信と待機ジョブを取り消し、遅い完了通知を無視する", () => {
+    const started = [];
+    const cancelled = [];
+    const callbacks = new Map();
+    const q = createPageLoadQueue(2, (slot, done) => {
+      started.push(slot);
+      callbacks.set(slot, done);
+      return () => {
+        cancelled.push(slot);
+        done();
+      };
+    });
+    for (const slot of [1, 99, 2, 100, 101]) q.enqueue(slot);
+    q.cancelWhere(slot => slot < 90);
+    callbacks.get(1)();
+    expect(started).toEqual([1, 99, 100]);
+    expect(cancelled).toEqual([1]);
+    expect(q.activeCount()).toBe(2);
+    q.clear();
+    expect(cancelled).toEqual([1, 99, 100]);
+    expect(q.pendingCount()).toBe(0);
+    expect(q.activeCount()).toBe(0);
+  });
+
   test("readerWindowRange は中央付近の半開区間を返すこと", () => {
     const { readerWindowRange, sumHeights } = require("../public/js/review-load-queue");
     expect(readerWindowRange(0, 10, 2)).toEqual({ start: 0, end: 3 });

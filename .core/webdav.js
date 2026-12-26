@@ -3,15 +3,14 @@ const fs = require("fs"); // ファイルシステム操作 - 同期/非同期�
 const path = require("path"); // パス操作 - クロスプラットフォーム対応のパス解決、正規化、セキュリティチェック用
 const http = require("http"); // HTTPサーバー - 低レベルHTTPサーバー実装、Keep-Alive、タイムアウト設定
 const https = require("https"); // HTTPSサーバー - SSL/TLS暗号化通信対応
+const { loadSSLOptions } = require("./server-tls");
+const { BlockList, isIPv4 } = require("node:net");
 const crypto = require("crypto"); // 暗号化・ハッシュ生成 - MD5/SHA256等のハッシュ関数、キャッシュキー生成用
 const os = require("os"); // OS情報取得 - CPU数、メモリ情報、プラットフォーム判定、並列度最適化用
 const stream = require("stream"); // ストリーム処理 - PassThrough、pipeline等のストリーム操作、メモリ効率化
 const { promisify } = require("util"); // コールバック→Promise変換 - 非同期処理の統一化、pipelineのPromise化
-const { execFile, spawn } = require("child_process"); // 外部プロセス実行 - ImageMagick等の外部コマンド呼び出し、フォールバック処理
-const zlib = require("zlib"); // レスポンス圧縮処理 - gzip/deflate圧縮
 
 // 外部ライブラリ
-const sharp = require("sharp"); // 画像変換ライブラリ - libvipsベース、WebP/JPEG/PNG変換、メタデータ取得、回転補正
 const webdav = require("webdav-server").v2; // WebDAVサーバー実装 - RFC4918準拠のWebDAVプロトコル、PROPFIND/PROPPATCH等
 const { LRUCache } = require("lru-cache"); // LRUキャッシュ管理 - 最近使用されたエントリを優先保持、メモリ効率化
 
@@ -24,26 +23,27 @@ const {
   getImageConversionEnabled, // 画像変換有効フラグ - 画像変換機能の有効/無効
   getCacheMinSize, // キャッシュ最小サイズ - キャッシュが有効なファイルサイズの最小値
   getCacheTTL, // キャッシュTTL - キャッシュの有効期限
-  getServerPort, // サーバーポート - WebDAVサーバーのポート番号
-  getServerRootPath, // サーバールートパス - WebDAVサーバーのルートディレクトリパス
-  getSSLCertPath, // SSL証明書パス - SSL証明書ファイルのパス
-  getSSLKeyPath, // SSL秘密鍵パス - SSL秘密鍵ファイルのパス
-  getImageMode, // 画像処理モード
-  getWebpEffort, // WebP effort 設定
-  getWebpEffortFast, // WebP effort fast 設定
-  getWebpPreset, // WebP preset 設定
-  getWebpReductionEffort, // WebP reduction effort 設定
-  getSharpPixelLimit, // Sharpピクセル制限
+  getRateLimitEnabled,
+  getRateLimitRequests,
+  getRateLimitWindow,
+  CONFIG_FILE,
+  loadConfig,
+  getRestartConfig,
+  getSettingsState,
+  parseConfigObject,
+  parseSettingsLanSubnet,
+  selectFileConfig,
+  isEditableConfigPatch,
   sanitizeConfigForSave, // /setting/save の検証
 } = require("./config"); // 設定管理モジュール
 
 // 画像変換モジュール
 const {
-  convertAndRespond,
   convertAndRespondWithLimit,
-  buildConversionCacheKeyFromSettings,
-  runWithConversionLimit,
+  buildConversionCacheKey,
+  readConversionSettings,
 } = require("./image"); // 画像変換モジュール
+const imageTemplates = require("../public/js/image-templates");
 const {
   recordImageTransfer,
   recordTextCompression,
@@ -51,13 +51,20 @@ const {
 } = require("./stats");
 
 // メモリキャッシュモジュール
-const { memoryCache, preloadFolderImages } = require("./memory-cache");
+const { memoryCache } = require("./memory-cache");
+const { scheduleImagePreload } = require("./image-preload");
+const { getImageCachePath } = require("./cache");
+const { getContentTypeFromPath } = require("./image-magick-helper");
 
 // ブラウザ向け作品プレビュー（一覧 API のみ。画像本体は既存 WebDAV GET 変換経路を使用）
-const { browseDirectory } = require("./review");
+const { browseDirectory, clearBrowseCache } = require("./review");
 const { IMAGE_EXTS } = require("./image-exts");
+const { GZIP_OPTIONS, enableWebDavCompression } = require("./webdav-compression");
+const { SafePhysicalFileSystem, isDavWriteStagingName } = require("./safe-dav-writes");
+const { resolveUnderRoot } = require("./archive-path");
+const { createRequestRateLimit } = require("./request-rate-limit");
+const pLimit = require("./p-limit-compat");
 
-const PassThrough = stream.PassThrough; // ストリーム処理 - PassThrough、pipeline等のストリーム操作、メモリ効率化
 const pipeline = promisify(stream.pipeline); // ストリーム処理 - PassThrough、pipeline等のストリーム操作、メモリ効率化
 
 function normalizeETag(etag) {
@@ -79,6 +86,95 @@ function decodeUrlPath(urlPath) {
   }
 }
 
+const DAV_READ_METHODS = ["GET", "HEAD", "OPTIONS", "PROPFIND"];
+const ADMIN_CHALLENGE = 'Basic realm="WebDAV Admin", charset="UTF-8"';
+
+function requestOrigin(req) {
+  return URL.parse(`${req.socket.encrypted ? "https" : "http"}://${req.headers.host || ""}`);
+}
+
+function encodeDavPath(decodedPath) {
+  const encoded = decodedPath.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+  return "/" + encoded + (encoded && decodedPath.endsWith("/") ? "/" : "");
+}
+
+function isSettingsLanConnection(req, subnet) {
+  if (!subnet) return false;
+  const local = (req.socket.localAddress || "").replace(/^::ffff:/, "");
+  const peer = (req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+  const host = req.headers.host;
+  return isIPv4(local) && isIPv4(peer) &&
+    (host === local || host === `${local}:${req.socket.localPort}`) &&
+    subnet.check(local) && subnet.check(peer);
+}
+
+function authorizeAdmin(req, res, credentialHash, {
+  mutation = false, allowLocalWithoutPassword = false, settingsLanSubnet = null,
+} = {}) {
+  res.setHeader("Cache-Control", "no-store");
+  const origin = requestOrigin(req);
+  const address = req.socket.remoteAddress;
+  const isLoopback = ["127.0.0.1", "::ffff:127.0.0.1", "::1"].includes(address);
+  const localHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host || "");
+  const localConnection = isLoopback && localHost;
+  const forwarded = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"]
+    .some((header) => req.headers[header] !== undefined);
+  const settingsWithoutPassword = allowLocalWithoutPassword && !forwarded &&
+    ((localConnection && (!credentialHash || settingsLanSubnet)) || isSettingsLanConnection(req, settingsLanSubnet));
+  if (!req.socket.encrypted && !localConnection && !settingsWithoutPassword) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Admin access over HTTP is limited to local connections allowed by the server. Use HTTPS for remote access.");
+    return false;
+  }
+  if (mutation && (
+    ["cross-site", "same-site"].includes(req.headers["sec-fetch-site"]) ||
+    (req.headers.origin !== undefined && req.headers.origin !== origin?.origin)
+  )) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return false;
+  }
+  if (settingsWithoutPassword) return true;
+  if (!credentialHash) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Set WEBDAV_ADMIN_PASSWORD in the server environment and restart the server. Then sign in as admin.");
+    return false;
+  }
+  const encoded = /^Basic +([A-Za-z0-9+/]+={0,2})$/i.exec(req.headers.authorization || "")?.[1];
+  if (encoded) {
+    const supplied = crypto.createHash("sha256").update(Buffer.from(encoded, "base64")).digest();
+    if (crypto.timingSafeEqual(supplied, credentialHash)) return true;
+  }
+  res.writeHead(401, { "WWW-Authenticate": ADMIN_CHALLENGE });
+  res.end("Admin authentication required.");
+  return false;
+}
+
+async function readConfigFile() {
+  try {
+    return parseConfigObject(await fs.promises.readFile(CONFIG_FILE, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+}
+
+async function writeConfigPatch(patch) {
+  const sanitized = sanitizeConfigForSave(patch, await readConfigFile());
+  const temporaryPath = `${CONFIG_FILE}.${crypto.randomUUID()}.tmp`;
+  try {
+    await fs.promises.writeFile(temporaryPath, JSON.stringify(sanitized, null, 2), {
+      encoding: "utf8",
+      flag: "wx",
+      mode: 0o600,
+    });
+    await fs.promises.rename(temporaryPath, CONFIG_FILE);
+  } catch (error) {
+    await fs.promises.unlink(temporaryPath).catch(() => {});
+    throw error;
+  }
+}
+
 /**
  * プレビュー表紙など ?w= で長辺 px を上書きする。
  * 欠落・範囲外は defaultSize。設定の PHOTO_SIZE より大きくしない（本文より粗い表紙用）。
@@ -95,12 +191,6 @@ function parseRequestedPhotoSize(url, defaultSize) {
   if (!Number.isFinite(w) || w < 100 || w > 8192) return defaultSize;
   return Math.min(w, cap);
 }
-
-/**
- * PROPFIND 等の全文 gzip。level 9 は CPU が重いので 5。
- * ストリーミング gzip にはしない（ヘッダ確定後の Content-Encoding 判定を維持）。
- */
-const GZIP_OPTIONS = { level: 5, memLevel: 8, windowBits: 15 };
 
 function isNotModified(req, headers) {
   const etag = headers.ETag || headers.Etag;
@@ -176,6 +266,8 @@ function handleConditionalAndRange(req, res, headers, size) {
     return { handled: true };
   }
 
+  if (req.method === "HEAD") return { handled: false, range: null };
+
   const ifRange = req.headers["if-range"];
   if (req.headers.range && ifRange !== undefined) {
     const validator = String(ifRange).trim();
@@ -204,16 +296,70 @@ function handleConditionalAndRange(req, res, headers, size) {
   return { handled: false, range };
 }
 
+function sendStoredImage(req, res, { file, data, size, contentType, etag, lastModified, originalBytes, cacheHit }) {
+  const headers = {
+    "Content-Type": contentType,
+    "Content-Length": size,
+    ETag: etag,
+    "Accept-Ranges": "bytes",
+  };
+  if (lastModified) headers["Last-Modified"] = lastModified;
+  const { handled, range } = handleConditionalAndRange(req, res, headers, size);
+  if (handled) return;
+  if (req.method === "HEAD") {
+    res.writeHead(200, headers).end();
+    return;
+  }
+  if (range) {
+    headers["Content-Length"] = range.end - range.start + 1;
+    headers["Content-Range"] = `bytes ${range.start}-${range.end}/${size}`;
+  }
+  res.once("finish", () => recordImageTransfer({
+    originalBytes,
+    optimizedBytes: headers["Content-Length"],
+    cacheHit,
+    partial: Boolean(range),
+  }));
+  res.writeHead(range ? 206 : 200, headers);
+  if (data) {
+    res.end(range ? data.subarray(range.start, range.end + 1) : data);
+  } else {
+    const input = typeof file === "string"
+      ? fs.createReadStream(file, range || undefined)
+      : file.createReadStream(range || undefined);
+    return pipeline(input, res).catch((error) => {
+      if (!res.destroyed) res.destroy();
+      if (error.code !== "ERR_STREAM_PREMATURE_CLOSE") logger.warn("[画像送信エラー]", error.message);
+    });
+  }
+}
+
 /**
  * WebDAVサーバー起動関数
- * config.txtの設定でWebDAVサーバーとHTTPサーバーを起動して画像変換機能を提供
+ * config.jsonの設定でWebDAVサーバーとHTTPサーバーを起動して画像変換機能を提供
  *
  * @param {string|null} activeCacheDir - アクティブキャッシュディレクトリ
  */
-function startWebDAV(activeCacheDir) {
-  // config.txtから動的に設定を読み込み
-  const PORT = getServerPort(); // サーバーポート - WebDAVサーバーのポート番号
-  const ROOT_PATH = getServerRootPath(); // サーバールートパス - WebDAVサーバーのルートディレクトリパス
+function startWebDAV(activeCacheDir, onListening, prepared) {
+  loadConfig({ failOnError: !prepared });
+  const restartConfig = prepared?.settings ?? getRestartConfig();
+  const { PORT, ROOT_PATH, WEBDAV_WRITE_ENABLED: writeEnabled } = restartConfig;
+  const sslOptions = prepared ? prepared.sslOptions : loadSSLOptions(restartConfig.SSL_CERT_PATH, restartConfig.SSL_KEY_PATH);
+  const useHTTPS = sslOptions !== null;
+  const settingsLan = parseSettingsLanSubnet(restartConfig.SETTINGS_LAN_SUBNET);
+  const settingsLanSubnet = settingsLan ? new BlockList() : null;
+  settingsLanSubnet?.addSubnet(settingsLan.address, settingsLan.prefixLength);
+  const retryAfter = createRequestRateLimit({
+    enabled: () => getRateLimitEnabled() &&
+      String(getDynamicConfig("EMERGENCY_DISABLE_RATE_LIMIT", false)).toLowerCase() !== "true",
+    requests: getRateLimitRequests,
+    windowMs: getRateLimitWindow,
+  });
+  const adminPassword = process.env.WEBDAV_ADMIN_PASSWORD;
+  const adminCredentialHash = adminPassword
+    ? crypto.createHash("sha256").update(`admin:${adminPassword}`).digest()
+    : null;
+  let saveTail = Promise.resolve();
 
   // 動的設定読み込み関数
   const getPhotoSize = () => getDynamicConfig("PHOTO_SIZE", 1024); // 写真サイズ - 写真サイズ
@@ -222,189 +368,67 @@ function startWebDAV(activeCacheDir) {
 
   // 画像変換対象の拡張子は `.core/image-exts.js`（プレビュー列挙と同一）
 
-  // 一覧・stat の TTL。取得のたびに延命しない（updateAgeOnGet: false）。
-  // 1 時間 + 延命だと差し替え画像の mtime が残り、古い WebP を出し続けていた。
+  // 画像のファイル情報は毎回取得し、一覧のみを再利用する。
   const DIR_TTL = 60 * 1000;
-  const STAT_TTL = 60 * 1000;
-
-  /**
-   * LRUキャッシュインスタンスの作成
-   * メモリ効率的なキャッシュ管理により、頻繁にアクセスされるファイルシステム操作を高速化
-   *
-   * 技術的詳細:
-   * - LRUアルゴリズム: 最近使用されたエントリを優先保持
-   * - メモリ制限: 最大エントリ数によるメモリ使用量制御
-   * - TTL管理: 期限切れエントリの自動削除
-   * - 分離設計: ディレクトリリストとファイル統計を独立管理
-   */
   const dirCache = new LRUCache({
     max: 10000, // 最大10,000エントリ（ディレクトリリスト）- 大量画像フォルダでのメモリ不足を防ぐため削減
     ttl: DIR_TTL,
     updateAgeOnGet: false,
   });
 
-  const statCache = new LRUCache({
-    max: 50000, // 最大50,000エントリ（ファイル統計情報）- 大量画像フォルダでのメモリ不足を防ぐため大幅削減
-    ttl: STAT_TTL,
-    updateAgeOnGet: false,
-  });
+  let cacheGeneration = 0;
 
-  // スタック処理システムでは並列処理制限は不要（順次処理のため）
-
-  /**
-   * ファイルシステム関数のキャッシュラッパー作成
-   * 各サーバーインスタンスごとに独立したキャッシュを持つため、元の関数を保存
-   */
-  const origReaddirSync = fs.readdirSync; // 元のreaddirSyncを保存
-  const origStatSync = fs.statSync; // 元のstatSyncを保存
-  const origReaddirP = fs.promises.readdir.bind(fs.promises); // 元のreaddirを保存
-  const origStatP = fs.promises.stat.bind(fs.promises); // 元のstatを保存
-
-  /**
-   * readdirSync（同期）のキャッシュラッパー
-   * ディレクトリリスト取得をキャッシュ化し、大量のファイルがあるディレクトリでのパフォーマンスを向上
-   *
-   * @param {string} dir - ディレクトリパス
-   * @param {Object} opts - オプション（{withFileTypes: true}など）
-   * @returns {string[]} ディレクトリ内のファイル名配列（MAX_LIST件まで）
-   *
-   * 処理フロー:
-   * 1. キャッシュから取得を試行
-   * 2. キャッシュミスの場合、opendirSyncでストリーミング読み込み（メモリ効率化）
-   * 3. エラー時は従来のreaddirSyncにフォールバック
-   * 4. 結果をキャッシュに保存
-   */
-  function readdirSyncWrap(dir, opts) {
-    // キャッシュチェック（LRUCacheのTTLが有効なら自動的に期限切れを判定）
-    const cached = dirCache.get(dir); // キャッシュから取得
-    if (cached) return cached.slice(0, getMaxList()); // キャッシュヒット時はMAX_LIST件まで返す
-
-    let names = []; // ファイル名配列
-    try {
-      // opendirSyncを使用したストリーミング読み込み（大量ファイル対応）
-      const dirHandle = fs.opendirSync(dir); // 同期opendir（Dirオブジェクトを返す）
-      let entry; // Dirオブジェクトのエントリ
-      // MAX_LIST件まで読み込み（メモリ使用量制限）
-      while (
-        (entry = dirHandle.readSync()) !== null &&
-        names.length < getMaxList()
-      ) {
-        names.push(entry.name); // ファイル名を配列に追加
+  function invalidateFileSystemCaches(paths, recursive) {
+    cacheGeneration++;
+    clearBrowseCache();
+    // Match aliases differing only in case on Windows without merging cache entries.
+    const normalize = path.sep === "\\" ? (name) => name.toLowerCase() : (name) => name;
+    const exact = new Set(paths.flatMap((name) => [normalize(name), normalize(path.dirname(name))]));
+    const prefixes = recursive ? paths.map((name) => normalize(path.join(name, path.sep))) : [];
+    for (const key of [...dirCache.keys()]) {
+      const name = normalize(key);
+      if (exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix))) {
+        dirCache.delete(key);
       }
-      dirHandle.closeSync(); // Dirオブジェクトをクローズ
-    } catch {
-      // エラー時は従来のreaddirSyncにフォールバック
-      names = origReaddirSync(dir, opts).slice(0, getMaxList()); // MAX_LIST件までに制限
-    }
-
-    // キャッシュ保存（エラーは警告ログを出力）
-    try {
-      dirCache.set(dir, names); // キャッシュに保存
-    } catch (e) {
-      logger.warn(`[キャッシュ保存エラー] readdirSync ${dir}: ${e.message}`);
-    }
-
-    return names; // ディレクトリ内のファイル名配列を返す
-  }
-
-  /**
-   * statSync（同期）のキャッシュラッパー
-   * ファイル統計情報取得をキャッシュ化し、頻繁なファイルアクセスを高速化
-   *
-   * @param {string} p - ファイル/ディレクトリパス
-   * @param {Object} opts - オプション
-   * @returns {Object} ファイル統計情報オブジェクト
-   */
-  function statSyncWrap(p, opts) {
-    const cached = statCache.get(p); // キャッシュから取得
-    if (cached) return cached; // キャッシュヒット時はそのまま返す
-
-    try {
-      const stat = origStatSync(p, opts); // 元のstatSyncを呼び出し
-      // キャッシュ保存（エラーは警告ログを出力）
-      try {
-        statCache.set(p, stat); // キャッシュに保存
-      } catch (e) {
-        logger.warn(`[キャッシュ保存エラー] statSync ${p}: ${e.message}`);
-      }
-      return stat; // ファイル統計情報を返す
-    } catch {
-      // ファイルが存在しない場合のデフォルトオブジェクト
-      return {
-        isFile: () => false, // ファイルではない
-        isDirectory: () => false, // ディレクトリではない
-        mtimeMs: 0, // 最終更新時刻
-        size: 0, // サイズ
-      }; // ファイルが存在しない場合のデフォルトオブジェクトを返す
     }
   }
 
-  /**
-   * readdir（非同期）のキャッシュラッパー
-   * 非同期ディレクトリリスト取得をキャッシュ化
-   *
-   * @param {string} dir - ディレクトリパス
-   * @param {Object} opts - オプション
-   * @returns {Promise<string[]>} ディレクトリ内のファイル名配列
-   */
-  async function readdirPWrap(dir, opts) {
-    const cached = dirCache.get(dir); // キャッシュから取得
-    if (cached) return cached.slice(0, getMaxList()); // キャッシュヒット時はMAX_LIST件まで返す
+  const origStatP = fs.promises.stat.bind(fs.promises);
+  const propfindStatLimit = pLimit(4);
+  const propfindStats = new WeakMap();
 
-    let names = [];
-    try {
-      // 非同期opendirを使用したストリーミング読み込み
-      const dirHandle = await fs.promises.opendir(dir); // 非同期opendir
-      for await (const entry of dirHandle) {
-        names.push(entry.name); // ファイル名を配列に追加
-        if (names.length >= getMaxList()) break; // MAX_LIST件に達したら終了
-      }
-      await dirHandle.close();
-    } catch {
-      // エラー時は従来のreaddirにフォールバック
-      names = await origReaddirP(dir, opts); // 非同期readdirにフォールバック
+  function readPropfindStat(realPath, context) {
+    let stats = propfindStats.get(context.request);
+    if (!stats) {
+      stats = new Map();
+      propfindStats.set(context.request, stats);
     }
-
-    // キャッシュ保存（エラーは警告ログを出力）
-    try {
-      dirCache.set(dir, names); // キャッシュに保存
-    } catch (e) {
-      logger.warn(`[キャッシュ保存エラー] readdir ${dir}: ${e.message}`);
+    let pending = stats.get(realPath);
+    if (!pending) {
+      pending = propfindStatLimit(() => {
+        if (context.response.destroyed) return null;
+        return origStatP(realPath).catch(() => null);
+      });
+      stats.set(realPath, pending);
     }
-
-    return names; // ディレクトリ内のファイル名配列を返す
+    return pending;
   }
 
-  /**
-   * stat（非同期）のキャッシュラッパー
-   * 非同期ファイル統計情報取得をキャッシュ化
-   *
-   * @param {string} p - ファイル/ディレクトリパス
-   * @param {Object} opts - オプション
-   * @returns {Promise<Object>} ファイル統計情報オブジェクト
-   */
-  async function statPWrap(p, opts) {
-    const cached = statCache.get(p); // キャッシュから取得
-    if (cached) return cached; // キャッシュヒット時はそのまま返す
+  async function readDirCached(dir) {
+    const limit = getMaxList();
+    const cached = dirCache.get(dir);
+    if (cached?.limit === limit) return cached.names;
 
-    try {
-      const stat = await origStatP(p, opts); // 元のstatを呼び出し
-      // キャッシュ保存（エラーは警告ログを出力）
-      try {
-        statCache.set(p, stat); // キャッシュに保存
-      } catch (e) {
-        logger.warn(`[キャッシュ保存エラー] stat ${p}: ${e.message}`);
-      }
-      return stat; // ファイル統計情報を返す
-    } catch {
-      // ファイルが存在しない場合のデフォルトオブジェクト
-      return {
-        isFile: () => false, // ファイルではない
-        isDirectory: () => false, // ディレクトリではない
-        mtimeMs: 0, // 最終更新時刻
-        size: 0, // サイズ
-      };
+    const generation = cacheGeneration;
+    const names = [];
+    const handle = await fs.promises.opendir(dir);
+    for await (const entry of handle) {
+      if (isDavWriteStagingName(entry.name)) continue;
+      names.push(entry.name);
+      if (names.length >= limit) break;
     }
+    if (generation === cacheGeneration) dirCache.set(dir, { limit, names });
+    return names;
   }
 
   /**
@@ -419,6 +443,8 @@ function startWebDAV(activeCacheDir) {
   const server = new webdav.WebDAVServer({
     requireAuthentification: false, // 認証なし（パブリックアクセス）
     autoLoad: { serializers: [] }, // カスタムシリアライザーは使用しない
+    // ライブラリの絶対 URL は HTTP 固定。TLS 接続では同じオリジンへのパスを返す。
+    respondWithPaths: useHTTPS,
   });
 
   /**
@@ -432,6 +458,10 @@ function startWebDAV(activeCacheDir) {
    * - セキュリティ対策: DoS攻撃や意図しない負荷増加を防止
    */
   server.beforeRequest((ctx, next) => {
+    if (!writeEnabled) {
+      ctx.response.setHeader("Allow", DAV_READ_METHODS.join(", "));
+      ctx.response.setHeader("DAV", "1");
+    }
     if (ctx.request.method === "PROPFIND") {
       const depthHeader = ctx.request.headers["depth"]; // Depthヘッダー取得
       const depth =
@@ -444,88 +474,48 @@ function startWebDAV(activeCacheDir) {
     }
     next(); // 次のミドルウェアに処理を委譲
   });
+  const pendingDavInvalidations = new WeakMap();
+  server.afterRequest((ctx, next) => {
+    pendingDavInvalidations.get(ctx.request)?.();
+    next();
+  });
 
   /**
    * キャッシュ機能付きWebDAVファイルシステムクラス
    * webdav-serverのPhysicalFileSystemを拡張し、ディレクトリリストとファイル統計情報をキャッシュ化
    * 大量のファイルがあるディレクトリでのWebDAV操作を高速化
    */
-  class CachedFileSystem extends webdav.PhysicalFileSystem {
-    /**
-     * コンストラクタ
-     * @param {string} rootPath - WebDAVのルートディレクトリパス
-     * @param {LRUCache} dirCache - ディレクトリリストキャッシュ
-     * @param {LRUCache} statCache - ファイル統計情報キャッシュ
-     */
-    constructor(rootPath, dirCache, statCache) {
-      // コンストラクタ
-      super(rootPath); // 親クラスのコンストラクタを呼び出し
-      this.dirCache = dirCache; // ディレクトリリストキャッシュ
-      this.statCache = statCache; // ファイル統計情報キャッシュ
-    }
-
-    /**
-     * ディレクトリ読み込みのキャッシュ化オーバーライド
-     * WebDAVのPROPFINDリクエストでディレクトリリストを取得する際にキャッシュを活用
-     *
-     * @param {string} path - ディレクトリパス
-     * @param {Object} ctx - WebDAVコンテキスト
-     * @param {Function} callback - コールバック関数
-     */
-    _readdir(path, ctx, callback) {
-      try {
-        const cached = this.dirCache.get(path); // キャッシュから取得
-        if (cached) return callback(null, cached.slice(0, getMaxList())); // キャッシュヒット時はMAX_LIST件まで返す
-      } catch (e) {
-        // キャッシュエラー時は親クラスの実装にフォールバック
+  class CachedFileSystem extends SafePhysicalFileSystem {
+    // 一覧は項目ごとに種類・サイズ・日時を要求する。同じ応答内では stat を共有する。
+    getStatProperty(davPath, ctx, property, callback) {
+      if (ctx.context.request?.method !== "PROPFIND") {
+        return super.getStatProperty(davPath, ctx, property, callback);
       }
-
-      // 親クラスの_readdirを呼び出し
-      super._readdir(path, ctx, (err, names) => {
-        if (!err && Array.isArray(names)) {
-          // エラーがなく配列の場合
-          try {
-            const limited = names.slice(0, getMaxList()); // MAX_LIST件までに制限
-            this.dirCache.set(path, limited); // キャッシュに保存
-            return callback(null, limited); // 制限後の配列を返す
-          } catch (e) {
-            // キャッシュ保存エラーの場合
-            logger.warn(
-              `[キャッシュ保存エラー] _readdir ${path}: ${e.message}`
-            );
-          }
-        } // エラーがなく配列の場合はMAX_LIST件までに制限
-        callback(err, names); // エラーまたはキャッシュ保存失敗時はそのまま返す
-      }); // 親クラスの_readdirを呼び出し
-    }
-
-    /**
-     * ファイル統計情報取得のキャッシュ化オーバーライド
-     * WebDAVのPROPFINDリクエストでファイル情報を取得する際にキャッシュを活用
-     *
-     * @param {string} path - ファイル/ディレクトリパス
-     * @param {Object} ctx - WebDAVコンテキスト
-     * @param {Function} callback - コールバック関数
-     */
-    _stat(path, ctx, callback) {
-      try {
-        const cached = this.statCache.get(path); // キャッシュから取得
-        if (cached) return callback(null, cached); // キャッシュヒット時はそのまま返す
-      } catch (e) {
-        // キャッシュエラー時は親クラスの実装にフォールバック
-      }
-
-      // 親クラスの_statを呼び出し
-      super._stat(path, ctx, (err, stat) => {
-        if (!err && stat) {
-          try {
-            this.statCache.set(path, stat); // キャッシュに保存
-          } catch (e) {
-            logger.warn(`[キャッシュ保存エラー] _stat ${path}: ${e.message}`);
-          }
-        }
-        callback(err, stat); // エラーまたはキャッシュ保存失敗時はそのまま返す
+      readPropfindStat(this.getRealPath(davPath).realPath, ctx.context).then((stat) => {
+        if (!stat) return callback(webdav.Errors.ResourceNotFound);
+        callback(null, stat[property]);
       });
+    }
+
+    _type(davPath, ctx, callback) {
+      if (ctx.context.request?.method !== "PROPFIND") {
+        return super._type(davPath, ctx, callback);
+      }
+      readPropfindStat(this.getRealPath(davPath).realPath, ctx.context).then((stat) => {
+        if (!stat) return callback(webdav.Errors.ResourceNotFound);
+        callback(null, stat.isDirectory() ? webdav.ResourceType.Directory : webdav.ResourceType.File);
+      });
+    }
+
+    _readDir(davPath, ctx, callback) {
+      if (ctx.context.request?.method !== "PROPFIND") {
+        return super._readDir(davPath, ctx, callback);
+      }
+      const { realPath } = this.getRealPath(davPath);
+      readDirCached(path.resolve(realPath)).then(
+        (names) => callback(null, names),
+        () => callback(webdav.Errors.ResourceNotFound)
+      );
     }
   }
 
@@ -533,12 +523,10 @@ function startWebDAV(activeCacheDir) {
    * WebDAVサーバーのファイルシステムマウント
    * キャッシュ機能付きファイルシステムをルートパス"/"にマウントし、HTTP/WebDAVハンドラを初期化する
    *
-   * 注意: ここでfsの同期/非同期関数をラップしてプロセス内でキャッシュを使うように差し替える
-   * 他モジュールも同じprocessのfsを参照するため副作用が発生する可能性がある
    */
   server.setFileSystem(
     "/",
-    new CachedFileSystem(ROOT_PATH, dirCache, statCache),
+    new CachedFileSystem(ROOT_PATH),
     (success) => {
       if (!success) {
         logger.error(`マウント失敗`);
@@ -552,46 +540,6 @@ function startWebDAV(activeCacheDir) {
        */
 
       // スタック処理システムでは複雑なin-flight管理は不要（順次処理のため）
-
-      /**
-       * セキュアなパス解決関数
-       * パストラバーサル攻撃を防ぎ、指定されたルートディレクトリ内のパスのみアクセスを許可
-       *
-       * @param {string} root - ルートディレクトリパス
-       * @param {string} urlPath - URLから取得したパス
-       * @returns {string} 解決された安全なパス
-       * @throws {Error} アクセスが拒否された場合
-       *
-       * 技術的詳細:
-       * - パストラバーサル対策: "../"等の危険なパス要素を検出
-       * - プラットフォーム対応: Windows/Unix系のパス区切り文字に対応
-       * - 大文字小文字: Windowsでは大文字小文字を区別しない比較
-       * - 正規化: path.resolveによる絶対パス化と正規化
-       */
-      const safeResolve = (root, urlPath) => {
-        const decoded = decodeURIComponent(urlPath || ""); // URLデコード
-        // クエリパラメータを削除して先頭のスラッシュを削除
-        const rel = decoded.split("?")[0].replace(/^\/+/, ""); // 相対パス部分
-        const candidate = path.resolve(root, rel); // 相対パスを絶対パスに解決
-        const rootResolved = path.resolve(root); // ルートパスを絶対パスに解決
-
-        // プラットフォームによって異なるパス比較（Windowsは大文字小文字を区別しない）
-        if (process.platform === "win32") {
-          const lc = candidate.toLowerCase(); // 小文字化
-          const rr = rootResolved.toLowerCase(); // 小文字化
-          if (!(lc === rr || lc.startsWith(rr + path.sep)))
-            throw new Error("Access denied"); // パスが一致しない場合はアクセス拒否
-        } else {
-          if (
-            !(
-              candidate === rootResolved ||
-              candidate.startsWith(rootResolved + path.sep)
-            )
-          )
-            throw new Error("Access denied"); // パスが一致しない場合はアクセス拒否
-        }
-        return candidate; // 安全なパスを返す
-      };
 
       /**
        * Content-Type判定関数
@@ -619,52 +567,6 @@ function startWebDAV(activeCacheDir) {
       };
 
       /**
-       * SSL証明書の読み込み
-       * 証明書と秘密鍵ファイルを読み込んでHTTPSサーバー用のオプションを生成
-       *
-       * @returns {Object|null} SSLオプション（証明書が設定されている場合）、null（証明書未設定の場合）
-       */
-      const loadSSLOptions = () => {
-        const certPath = getSSLCertPath();
-        const keyPath = getSSLKeyPath();
-
-        // 証明書が設定されていない場合はHTTPのまま
-        if (
-          !certPath ||
-          !keyPath ||
-          certPath.trim() === "" ||
-          keyPath.trim() === ""
-        ) {
-          return null;
-        }
-
-        try {
-          // 証明書ファイルの存在確認
-          if (!fs.existsSync(certPath)) {
-            logger.warn(`[SSL] 証明書ファイルが見つかりません: ${certPath}`);
-            return null;
-          }
-          if (!fs.existsSync(keyPath)) {
-            logger.warn(`[SSL] 秘密鍵ファイルが見つかりません: ${keyPath}`);
-            return null;
-          }
-
-          // 証明書と秘密鍵を読み込む
-          const cert = fs.readFileSync(certPath, "utf8");
-          const key = fs.readFileSync(keyPath, "utf8");
-
-          logger.info(`[SSL] 証明書を読み込みました: ${certPath}`);
-          return { cert, key };
-        } catch (e) {
-          logger.error(`[SSL] 証明書の読み込みに失敗しました: ${e.message}`);
-          return null;
-        }
-      };
-
-      const sslOptions = loadSSLOptions();
-      const useHTTPS = sslOptions !== null;
-
-      /**
        * HTTP/HTTPSサーバーの作成
        * 画像変換機能付きのHTTP/HTTPSサーバーを起動し、WebDAVリクエストと画像変換リクエストを処理
        *
@@ -678,8 +580,16 @@ function startWebDAV(activeCacheDir) {
       const httpServer = (useHTTPS ? https : http).createServer(
         useHTTPS ? sslOptions : undefined,
         async (req, res) => {
+          if (!httpServer.listening) {
+            return res.writeHead(503, { Connection: "close" }).end("Service unavailable");
+          }
           // EventEmitterメモリリーク防止
           res.setMaxListeners(20); // 最大リスナー数を20に設定
+          const delay = retryAfter(req.socket.remoteAddress);
+          if (delay > 0) {
+            res.writeHead(429, { "Retry-After": delay, "Cache-Control": "no-store" });
+            return res.end("Too many requests");
+          }
 
           // シンプルな監視開始
           const requestId = Date.now(); // 簡単なリクエストID
@@ -695,13 +605,13 @@ function startWebDAV(activeCacheDir) {
             "unknown";
 
           const urlPath = req.url.split("?")[0]; // クエリパラメータを削除
-          const displayPath = decodeUrlPath(urlPath);
+          const displayPath = req.method === "OPTIONS" && urlPath === "*" ? "/" : decodeUrlPath(urlPath);
           if (displayPath === null) {
             res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
             return res.end("Bad request");
           }
+          if (displayPath.split("/").some(isDavWriteStagingName)) return res.writeHead(404).end();
           const ext = path.extname(displayPath).toLowerCase(); // 拡張子を小文字化
-          let fullPath; // フルパス
 
           // --- アイコンファイルエンドポイント: /icons を提供 ---
           // 目的: favicon等のアイコンファイルを提供する
@@ -779,6 +689,7 @@ function startWebDAV(activeCacheDir) {
                   );
                   const params = new URLSearchParams(rawQuery);
                   const rel = params.get("path") || "";
+                  if (rel.split(/[\\/]/).some(isDavWriteStagingName)) return res.writeHead(404).end();
                   const query = params.get("q") || "";
                   const sort = params.get("sort") || "name-asc";
                   // thumbs=1 のときだけ表紙探索（子 readdir）。既定はオフで軽量一覧。
@@ -897,18 +808,22 @@ function startWebDAV(activeCacheDir) {
           }
 
           // --- 設定UIエンドポイント: /setting を提供 ---
-          // 目的: config.txt の内容を閲覧・編集する簡易UIを提供する
           try {
-            const SETTING_PREFIX = "/setting"; // 設定UIのプレフィックス
-            const cfgPath = path.join(__dirname, "..", "config.json"); // 設定ファイルのパス
-
-            if (
-              urlPath === "/setting" || // "setting"の場合
-              urlPath.startsWith(SETTING_PREFIX + "/") || // "setting/"から始まる場合
-              urlPath === SETTING_PREFIX // "setting"の場合
-            ) {
+            const SETTING_PREFIX = "/setting";
+            if (urlPath === SETTING_PREFIX || urlPath.startsWith(SETTING_PREFIX + "/")) {
+              if (!authorizeAdmin(req, res, adminCredentialHash, {
+                mutation: req.method === "POST",
+                allowLocalWithoutPassword: true,
+                settingsLanSubnet,
+              })) return;
+              res.setHeader("X-Content-Type-Options", "nosniff");
+              res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
               const publicDir = path.join(__dirname, "..", "public"); // パスを結合
-              // const cfgPath = ... (不要なので削除)
+              if (req.method === "GET" && /^\/setting\/state\/?$/.test(urlPath)) {
+                const state = getSettingsState(await readConfigFile(), restartConfig);
+                res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+                return res.end(JSON.stringify(state));
+              }
 
               // GET /setting/sysinfo -> システム情報を含むJSON（APIエンドポイントを先に処理）
               if (
@@ -1041,95 +956,47 @@ function startWebDAV(activeCacheDir) {
                 }
               }
 
-              // GET /setting/data -> 設定内容を含むJSON (config.jsonの中身)
-              if (
-                req.method === "GET" && // GETメソッドの場合
-                (urlPath === "/setting/data" || urlPath === "/setting/data/") // "setting/data"または"setting/data/"の場合
-              ) {
-                try {
-                  const jsonContent = await fs.promises
-                    .readFile(cfgPath, "utf8") // 設定ファイルを読み込む
-                    .catch(() => "{}"); // 設定ファイルが存在しない場合は空JSONを返す
-
-                  // 念のためパースして妥当性を確認
-                  try {
-                    JSON.parse(jsonContent);
-                  } catch (e) {
-                    // パースエラー時は空JSONとみなす
-                    res.writeHead(200, {
-                      "Content-Type": "application/json; charset=utf-8",
-                    });
-                    return res.end("{}");
-                  }
-
-                  res.writeHead(200, {
-                    "Content-Type": "application/json; charset=utf-8",
-                  }); // コンテントタイプを設定
-                  return res.end(jsonContent); // 設定JSONをそのまま送信
-                } catch (e) {
-                  // 設定ファイル読み込みエラーの場合
-                  logger.warn("[setting read error]", e); // エラーログ
-                  res.writeHead(500, {
-                    "Content-Type": "application/json; charset=utf-8",
-                  }); // コンテントタイプを設定
-                  return res.end(JSON.stringify({ error: "read_error" })); // 設定内容を送信
-                }
+              if (req.method === "GET" && /^\/setting\/data\/?$/.test(urlPath)) {
+                const config = selectFileConfig(await readConfigFile());
+                res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+                return res.end(JSON.stringify(config));
               }
 
-              // POST /setting/save -> 設定内容を書き込み（JSONデータそのものを期待）
-              if (
-                req.method === "POST" && // POSTメソッドの場合
-                (urlPath === "/setting/save" || urlPath === "/setting/save/") // "setting/save"または"setting/save/"の場合
-              ) {
-                let body = ""; // ボディ
-                req.on("data", (chunk) => {
-                  // データを受信
-                  body += chunk.toString(); // ボディを追加
-                  // 制限: 大きすぎるボディは切断
-                  if (body.length > 1e6) {
-                    // ボディが1MBを超える場合
-                    res.writeHead(413); // ステータスコードを413に設定
-                    res.end("Payload too large"); // ペイロードが大きすぎる場合はPayload too largeを送信
-                    req.connection.destroy(); // 接続を破棄
-                  }
-                }); // データを受信
-                req.on("end", async () => {
-                  // データを受信完了
-                  try {
-                    const obj = JSON.parse(body || "{}"); // ボディをJSONパース
+              if (req.method === "POST" && /^\/setting\/save\/?$/.test(urlPath)) {
+                const contentType = req.headers["content-type"]?.split(";")[0].trim().toLowerCase();
+                if (contentType !== "application/json") {
+                  res.writeHead(415);
+                  return res.end("Expected application/json");
+                }
 
-                    let previous = {};
-                    try {
-                      previous = JSON.parse(
-                        await fs.promises.readFile(cfgPath, "utf8")
-                      );
-                    } catch {
-                      previous = {};
-                    }
-                    const sanitized = sanitizeConfigForSave(obj, previous);
-
-                    // 安全のため、必ず JSON 文字列形式で書き込む
-                    // アトミックな書き込み: 一時ファイルに書いてからリネーム
-                    const tmpCfgPath = cfgPath + ".tmp";
-                    await fs.promises.writeFile(
-                      tmpCfgPath,
-                      JSON.stringify(sanitized, null, 2),
-                      "utf8"
-                    );
-                    await fs.promises.rename(tmpCfgPath, cfgPath);
-                    logger.info("[設定保存] config.json が更新されました"); // 設定保存ログ
-                    res.writeHead(200, {
-                      "Content-Type": "text/plain; charset=utf-8",
-                    }); // コンテントタイプを設定
-                    return res.end("OK"); // OKを送信
-                  } catch (e) {
-                    // 設定保存エラーの場合
-                    logger.error("[setting save error]", e); // エラーログ
-                    res.writeHead(500); // ステータスコードを500に設定
-                    return res.end("Internal error"); // 内部エラーの場合はInternal errorを送信
+                const chunks = [];
+                let bytes = 0;
+                for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+                  bytes += chunk.length;
+                  if (bytes > 1_000_000) {
+                    res.writeHead(413, { Connection: "close" });
+                    return res.end("Payload too large");
                   }
-                });
-                return; // 設定保存完了
+                  chunks.push(chunk);
+                }
+
+                let patch;
+                try {
+                  patch = parseConfigObject(Buffer.concat(chunks).toString("utf8"));
+                } catch {
+                  res.writeHead(400);
+                  return res.end("Invalid configuration");
+                }
+                if (!isEditableConfigPatch(patch)) {
+                  res.writeHead(400);
+                  return res.end("Unknown, read-only or invalid setting");
+                }
+
+                const saved = saveTail.then(() => writeConfigPatch(patch));
+                saveTail = saved.catch(() => {});
+                await saved;
+                res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+                return res.end("OK");
               }
 
               // 未対応の /setting パスは 404
@@ -1138,31 +1005,53 @@ function startWebDAV(activeCacheDir) {
             }
           } catch (e) {
             logger.warn("[setting ui handler error]", e); // 設定UIハンドラーエラーログ
-            // 続行して通常の処理にフォールバック
+            if (res.destroyed || res.writableEnded) return;
+            if (!res.headersSent) res.writeHead(500);
+            return res.end("Internal error");
           }
 
-          try {
-            fullPath = safeResolve(ROOT_PATH, urlPath); // パスを解決
-          } catch (e) {
+          const isDavRead = DAV_READ_METHODS.includes(req.method);
+          if (!isDavRead) {
+            if (!writeEnabled) {
+              res.writeHead(405, { Allow: DAV_READ_METHODS.join(", ") });
+              return res.end("WebDAV is read-only.");
+            }
+            if (!authorizeAdmin(req, res, adminCredentialHash, { mutation: true })) return;
+          }
+
+          const fullPath = displayPath.startsWith("/") && resolveUnderRoot(ROOT_PATH, displayPath);
+          if (!fullPath) {
             res.writeHead(403); // ステータスコードを403に設定
             return res.end("Access denied"); // アクセスが拒否された場合はAccess deniedを送信
           }
 
-          // 書き込み系は一覧・stat キャッシュを親ごと捨てる（TTL 待ちにしない）
-          if (
-            req.method === "PUT" ||
-            req.method === "DELETE" ||
-            req.method === "MKCOL" ||
-            req.method === "MOVE" ||
-            req.method === "COPY"
-          ) {
-            try {
-              dirCache.delete(fullPath);
-              statCache.delete(fullPath);
-              const parentPath = path.dirname(fullPath);
-              dirCache.delete(parentPath);
-              statCache.delete(parentPath);
-            } catch (_) {}
+          let destinationFile;
+          if (req.method === "COPY" || req.method === "MOVE") {
+            const origin = requestOrigin(req)?.origin;
+            const destination = req.headers.destination && URL.parse(req.headers.destination, origin);
+            if (!destination || destination.origin !== origin || destination.search || destination.hash) {
+              res.writeHead(400);
+              return res.end("Invalid Destination");
+            }
+            const destinationPath = decodeUrlPath(destination.pathname);
+            destinationFile = resolveUnderRoot(ROOT_PATH, destinationPath);
+            if (!destinationFile || destinationPath.split("/").some(isDavWriteStagingName)) {
+              res.writeHead(403);
+              return res.end("Access denied");
+            }
+            req.headers.destination = encodeDavPath(destinationPath);
+          }
+
+          if (destinationFile || ["PUT", "DELETE", "MKCOL"].includes(req.method)) {
+            const paths = req.method === "COPY" ? [destinationFile] : [fullPath];
+            if (req.method === "MOVE") paths.push(destinationFile);
+            const recursive = Boolean(destinationFile) || req.method === "DELETE";
+            const invalidate = () => invalidateFileSystemCaches(paths, recursive);
+            // Run at the end of DAV processing, including writes that partly succeed.
+            pendingDavInvalidations.set(req, invalidate);
+            res.once("close", () => {
+              if (!res.writableFinished) invalidate();
+            });
           }
 
           // PROPFINDリクエストの詳細ログ出力
@@ -1179,447 +1068,109 @@ function startWebDAV(activeCacheDir) {
            * 画像ファイルのGETリクエスト処理（並列処理）
            * 画像拡張子を持つファイルへのアクセス時に変換処理を直接実行
            */
-          if (req.method === "GET" && IMAGE_EXTS.includes(ext)) {
-            // logger.info(`[変換要求] ${fullPath}`); // 変換要求ログ
-
-            // 並列制限付きで直接変換処理を実行（スタック処理は使用しない）
-            (async () => {
-              const st = await statPWrap(fullPath).catch(() => null);
-
-              // ファイルが存在しない場合（ディレクトリやファイルでない場合）
-              if (!st || !st.isFile()) {
-                logger.warn(`[404 Not Found] ${fullPath}`); // 404 Not Foundログ
-                res.writeHead(404); // ステータスコードを404に設定
-                return res.end("Not found"); // ファイルが見つからない場合はNot foundを送信
-              }
-
-              const recordImageStats = (optimizedBytes, cacheHit = false) => {
-                if (!getImageConversionEnabled()) return;
-                if (!st || typeof st.size !== "number" || st.size <= 0) return;
-                const optimized =
-                  typeof optimizedBytes === "number" && optimizedBytes >= 0
-                    ? optimizedBytes
-                    : st.size;
-                try {
-                  recordImageTransfer({
-                    originalBytes: st.size,
-                    optimizedBytes: optimized,
-                    cacheHit,
-                  });
-                } catch (_) {}
-              };
-
-              // 画像変換機能が無効の場合は元画像をそのまま返す
+          if ((req.method === "GET" || req.method === "HEAD") && IMAGE_EXTS.includes(ext)) {
+            try {
               if (!getImageConversionEnabled()) {
-                logger.info(
-                  `[画像変換無効] 元画像をそのまま返します: ${fullPath}`
-                );
-                const fileExt = path.extname(fullPath).toLowerCase();
-                let contentType = "application/octet-stream";
-                if (fileExt === ".jpg" || fileExt === ".jpeg")
-                  contentType = "image/jpeg";
-                else if (fileExt === ".png") contentType = "image/png";
-                else if (fileExt === ".gif") contentType = "image/gif";
-                else if (fileExt === ".webp") contentType = "image/webp";
-                else if (fileExt === ".bmp") contentType = "image/bmp";
-                else if (fileExt === ".tiff" || fileExt === ".tif")
-                  contentType = "image/tiff";
-                else if (fileExt === ".avif") contentType = "image/avif";
-                else if (fileExt === ".heic" || fileExt === ".heif")
-                  contentType = "image/heic";
-
-                const originalHeaders = {
-                  "Content-Type": contentType,
-                  "Content-Length": st.size,
-                  "Last-Modified": new Date(st.mtimeMs).toUTCString(),
-                  ETag: '"' + st.size + "-" + Number(st.mtimeMs) + '"',
-                  "Accept-Ranges": "bytes",
-                  Connection: "Keep-Alive",
-                  "Keep-Alive": "timeout=600",
-                };
-
-                const conditional = handleConditionalAndRange(
-                  req,
-                  res,
-                  originalHeaders,
-                  st.size
-                );
-                if (conditional.handled) return;
-
-                if (conditional.range) {
-                  const { start, end } = conditional.range;
-                  res.writeHead(206, {
-                    ...originalHeaders,
-                    "Content-Length": end - start + 1,
-                    "Content-Range": `bytes ${start}-${end}/${st.size}`,
+                // 差し替え時もヘッダーと本文が同じファイルを参照するようにする。
+                const original = await fs.promises.open(fullPath, "r").catch(() => null);
+                if (!original) return res.writeHead(404).end("Not found");
+                try {
+                  const stat = await original.stat();
+                  if (!stat.isFile()) return res.writeHead(404).end("Not found");
+                  await sendStoredImage(req, res, {
+                    file: original,
+                    size: stat.size,
+                    contentType: getContentTypeFromPath(fullPath),
+                    etag: `"${stat.size}-${stat.mtimeMs}-${stat.ctimeMs}-${stat.dev}-${stat.ino}"`,
+                    lastModified: new Date(stat.mtimeMs).toUTCString(),
+                    originalBytes: stat.size,
+                    cacheHit: false,
                   });
-                  const fileStream = fs.createReadStream(fullPath, {
-                    start,
-                    end,
-                  });
-                  fileStream.pipe(res);
-                  fileStream.on("error", (err) => {
-                    logger.error(
-                      `[元画像Range送信失敗] ${displayPath}: ${err.message}`
-                    );
-                    if (!res.headersSent) res.writeHead(500);
-                    res.end("Failed to read original image");
-                  });
-                  fileStream.on("end", () => {
-                    recordImageStats(end - start + 1, false);
-                    logger.info(
-                      `[通信量] ${displayPath} - 送信: ${((end - start + 1) / 1024).toFixed(1)} KB (元画像Range)`
-                    );
-                  });
-                  return;
+                } finally {
+                  await original.close();
                 }
-
-                res.writeHead(200, originalHeaders);
-
-                const fileStream = fs.createReadStream(fullPath);
-                fileStream.pipe(res);
-                fileStream.on("error", (err) => {
-                  logger.error(
-                    `[元画像送信失敗] ${displayPath}: ${err.message}`
-                  );
-                  if (!res.headersSent) res.writeHead(500);
-                  res.end("Failed to read original image");
-                });
-                fileStream.on("end", () => {
-                  recordImageStats(st.size, false);
-                logger.info(
-                  `[通信量] ${displayPath} - 送信: ${(st.size / 1024).toFixed(1)} KB (元画像)`
-                );
-                });
                 return;
               }
 
-              // 画像サイズが1MB以上の場合のみファイルキャッシュ（ディスク容量節約のため）
-              const shouldCache = st.size >= getCacheMinSize(); // ファイルキャッシュが必要かどうか
-
-              /**
-               * 品質パラメータの取得と検証
-               * クエリパラメータから品質を取得し、30-90の範囲に制限
-               * 設定ファイルから動的にデフォルト品質を取得
-               */
-              const qParam = req.url.match(/[?&]q=(\d+)/)?.[1]; // 品質パラメータを取得
-              const quality = qParam // 品質パラメータが存在する場合は品質パラメータを取得
-                ? Math.min(Math.max(parseInt(qParam, 10), 30), 90) // 品質パラメータを30-90の範囲に制限
-                : getDefaultQuality(); // デフォルト品質を取得して品質パラメータを設定
-              const photoSize = parseRequestedPhotoSize(
-                req.url,
-                getPhotoSize()
-              );
-
-              /**
-               * キャッシュキー（メモリ・ファイル共通）。
-               * 変換設定を含めないと画質変更後も古い WebP が返る。
-               */
-              const key = buildConversionCacheKeyFromSettings({
+              const stat = await origStatP(fullPath).catch(() => null);
+              if (!stat?.isFile()) return res.writeHead(404).end("Not found");
+              const requestedTemplates = new URLSearchParams(req.url.slice(urlPath.length)).getAll("template");
+              const template = requestedTemplates.length === 1
+                ? imageTemplates.find(({ id }) => id === requestedTemplates[0])
+                : undefined;
+              const qParam = req.url.match(/[?&]q=(\d+)/)?.[1];
+              const quality = template?.quality ?? (qParam
+                ? Math.min(Math.max(parseInt(qParam, 10), 30), 90)
+                : getDefaultQuality());
+              const photoSize = template?.size ?? parseRequestedPhotoSize(req.url, getPhotoSize());
+              const conversionSettings = readConversionSettings(template?.mode);
+              const key = buildConversionCacheKey({
+                ...conversionSettings,
                 fullPath,
                 photoSize,
                 quality,
-                mtimeMs: st.mtimeMs,
-                size: st.size,
+                stat,
               });
-              const cachePath =
-                shouldCache && activeCacheDir // ファイルキャッシュが必要で、キャッシュディレクトリが存在する場合のみ
-                  ? path.join(activeCacheDir, key + ".webp") // キャッシュパスを設定
-                  : null; // キャッシュディレクトリが存在しない場合はnullを設定
+              const folder = path.dirname(fullPath);
+              const cachePath = getImageCachePath(activeCacheDir, key, stat.size, getCacheMinSize());
 
-              // フォルダパスを抽出（メモリキャッシュ用）
-              const folderPath = path.dirname(fullPath);
+              const serveCached = async () => {
+                const data = memoryCache.get(folder, key);
+                const cached = !data && cachePath
+                  ? await fs.promises.stat(cachePath).catch(() => null)
+                  : null;
+                const size = data?.length || (cached?.isFile() ? cached.size : 0);
+                if (res.destroyed || res.writableEnded) return true;
+                if (!size) return false;
+                sendStoredImage(req, res, {
+                  file: cachePath, data, size,
+                  contentType: "image/webp",
+                  etag: '"' + key + "-" + size + '"',
+                  originalBytes: stat.size,
+                  cacheHit: true,
+                });
+                return true;
+              };
 
-              // 現在のフォルダを設定（フォルダ変更検知）
-              const previousFolder = memoryCache.currentFolder;
-              // logger.info(`[フォルダ確認] previousFolder: "${previousFolder}", folderPath: "${folderPath}"`);
-              memoryCache.setCurrentFolder(folderPath);
-
-              // フォルダ変更時または最初のリクエスト時に事前変換をトリガー（バックグラウンドで実行）
-              if (previousFolder !== folderPath) {
-                const changeType =
-                  previousFolder === null ? "初回アクセス" : "フォルダ変更";
-                // logger.info(`[${changeType}検出] "${previousFolder}" → "${folderPath}" - 事前変換をトリガー`);
-                // 事前変換用の変換関数を作成
-                const convertForPreload = async (imageFullPath, cacheKey) => {
-                  try {
-                    const imageSt = await statPWrap(imageFullPath).catch(
-                      () => null
-                    );
-                    if (!imageSt || !imageSt.isFile()) return null;
-
-                    // キャッシュファイルパスを生成
-                    const imageCachePath = activeCacheDir
-                      ? path.join(activeCacheDir, cacheKey + ".webp")
-                      : null;
-
-                    // キャッシュファイルが既に存在する場合は読み込んで返す
-                    if (imageCachePath && fs.existsSync(imageCachePath)) {
-                      return await fs.promises
-                        .readFile(imageCachePath)
-                        .catch(() => null);
-                    }
-
-                    // Sharp 本体だけ conversionLimit を共有。ディスクキャッシュヒットは枠を使わない。
-                    return await runWithConversionLimit(async () => {
-                    const imageMode = getImageMode();
-                    const isFast = imageMode === 1;
-                    const imageQuality = getDefaultQuality();
-                    const Photo_Size = getPhotoSize();
-
-                    let transformer = sharp(imageFullPath, {
-                      limitInputPixels: getSharpPixelLimit(),
-                    });
-                    if (!isFast) transformer = transformer.rotate();
-
-                    if (Photo_Size) {
-                      if (isFast) {
-                        transformer = transformer.resize({
-                          width: Photo_Size,
-                          withoutEnlargement: true,
-                        });
-                      } else {
-                        const meta = await transformer.metadata();
-                        if (meta.width != null && meta.height != null) {
-                          if (meta.width < meta.height) {
-                            transformer = transformer.resize({
-                              width: Photo_Size,
-                              withoutEnlargement: true,
-                            });
-                          } else {
-                            transformer = transformer.resize({
-                              height: Photo_Size,
-                              withoutEnlargement: true,
-                            });
-                          }
-                        }
-                      }
-                    }
-
-                    const effortVal = isFast
-                      ? getWebpEffortFast()
-                      : getWebpEffort();
-                    const presetVal = getWebpPreset();
-                    const reductionEffortVal = getWebpReductionEffort();
-
-                    transformer = transformer.webp({
-                      quality: imageQuality,
-                      effort: effortVal,
-                      preset: presetVal,
-                      nearLossless: false,
-                      smartSubsample: isFast ? false : true,
-                      reductionEffort: reductionEffortVal,
-                    });
-
-                    const buffer = await transformer
-                      .toBuffer()
-                      .catch(() => null);
-                    if (!buffer) return null;
-
-                    if (imageCachePath) {
-                      try {
-                        const tmpPath =
-                          imageCachePath +
-                          `.tmp-${crypto.randomBytes(6).toString("hex")}`;
-                        await fs.promises.writeFile(tmpPath, buffer);
-                        await fs.promises
-                          .rename(tmpPath, imageCachePath)
-                          .catch(() => {
-                            fs.promises.unlink(tmpPath).catch(() => {});
-                          });
-                      } catch (_) {
-                        // キャッシュ保存エラーは無視
-                      }
-                    }
-
-                    return buffer;
-                    });
-                  } catch (err) {
-                    // 変換エラーは無視
-                    return null;
+              // 本文の既定設定での GET だけが先読みを起動する。
+              if (req.method === "GET" && !template && memoryCache.getPreloadEnabled() &&
+                  photoSize === getPhotoSize() && quality === getDefaultQuality()) {
+                res.once("finish", () => {
+                  if (res.statusCode === 200) {
+                    scheduleImagePreload(folder, activeCacheDir, photoSize, quality, path.basename(fullPath), conversionSettings)
+                      .catch((error) => logger.warn("[事前変換]", error.message));
                   }
-                };
-
-                // キャッシュキー生成関数
-                const getCacheKeyForPreload = (imageFullPath, imageSt) =>
-                  buildConversionCacheKeyFromSettings({
-                    fullPath: imageFullPath,
-                    photoSize: getPhotoSize(),
-                    quality: getDefaultQuality(),
-                    mtimeMs: imageSt.mtimeMs,
-                    size: imageSt.size,
-                  });
-
-                // 事前変換をトリガー（非同期で実行、エラーは無視）
-                preloadFolderImages(
-                  folderPath,
-                  convertForPreload,
-                  getCacheKeyForPreload
-                ).catch(() => {});
+                });
               }
 
-              /**
-               * メモリキャッシュのチェック（最優先）
-               * メモリキャッシュに存在すれば直接レスポンスを返す
-               */
-              const memoryCachedData = memoryCache.get(folderPath, key);
-              if (memoryCachedData) {
-                // logger.info(`[メモリキャッシュヒット] ${displayPath}`);
-                const headers = {
-                  "Content-Type": "image/webp",
-                  "Content-Length": memoryCachedData.length,
-                  "Last-Modified": new Date(st.mtimeMs).toUTCString(),
-                  ETag: '"' + key + "-" + memoryCachedData.length + '"',
-                  "Accept-Ranges": "bytes",
-                  Connection: "Keep-Alive",
-                  "Keep-Alive": "timeout=600",
-                };
-                const conditional = handleConditionalAndRange(
-                  req,
-                  res,
-                  headers,
-                  memoryCachedData.length
-                );
-                if (conditional.handled) return;
-                if (conditional.range) {
-                  const { start, end } = conditional.range;
-                  const partial = memoryCachedData.subarray(start, end + 1);
-                  res.writeHead(206, {
-                    ...headers,
-                    "Content-Length": partial.length,
-                    "Content-Range": `bytes ${start}-${end}/${memoryCachedData.length}`,
-                  });
-                  res.end(partial);
-                  recordImageStats(partial.length, true);
-                  logger.info(
-                    `[通信量] ${displayPath} - 送信: ${(partial.length / 1024).toFixed(1)} KB (元: ${(st.size / 1024).toFixed(1)} KB, メモリキャッシュRange)`
-                  );
-                  return;
-                }
-                res.writeHead(200, headers);
-                res.end(memoryCachedData);
-                recordImageStats(memoryCachedData.length, true);
-                logger.info(
-                  `[通信量] ${displayPath} - 送信: ${(memoryCachedData.length / 1024).toFixed(1)} KB (元: ${(st.size / 1024).toFixed(1)} KB, 圧縮率: ${((1 - memoryCachedData.length / st.size) * 100).toFixed(1)}%, メモリキャッシュ)`
-                );
-                return;
+              if (await serveCached()) return;
+              if (req.method === "HEAD") {
+                // On a cache miss the encoded length and byte validator are unknown.
+                return res.writeHead(200, { "Content-Type": "image/webp" }).end();
               }
 
-              /**
-               * キャッシュファイルの存在確認とレスポンス
-               * 非同期でチェックしてブロッキングを避ける
-               */
-              if (shouldCache) {
-                try {
-                  const cst = await statPWrap(cachePath).catch(() => null);
-                  if (cst && cst.isFile && cst.isFile()) {
-                    // キャッシュファイルが存在する場合、直接レスポンス
-                    const headers = {
-                      "Content-Type": "image/webp", // コンテントタイプを設定
-                      "Content-Length": cst.size, // コンテント長を設定
-                      "Last-Modified": new Date(st.mtimeMs).toUTCString(), // 最終更新時間を設定
-                      ETag: '"' + key + "-" + cst.size + '"', // ETagを設定
-                      "Accept-Ranges": "bytes",
-                      Connection: "Keep-Alive", // 接続を保持
-                      "Keep-Alive": "timeout=600", // 接続タイムアウトを600秒に設定
-                    }; // ヘッダーを設定
-                    const conditional = handleConditionalAndRange(
-                      req,
-                      res,
-                      headers,
-                      cst.size
-                    );
-                    if (conditional.handled) return;
-                    try {
-                      const range = conditional.range;
-                      const streamOptions = range
-                        ? { start: range.start, end: range.end }
-                        : undefined;
-                      const responseBytes = range
-                        ? range.end - range.start + 1
-                        : cst.size;
-                      if (range) {
-                        res.writeHead(206, {
-                          ...headers,
-                          "Content-Length": responseBytes,
-                          "Content-Range": `bytes ${range.start}-${range.end}/${cst.size}`,
-                        });
-                      } else {
-                        res.writeHead(200, headers); // ステータスコードを200に設定してヘッダーを送信
-                      }
-                      const s = fs.createReadStream(cachePath, streamOptions);
-                      let recorded = false;
-                      const recordOnce = () => {
-                        if (recorded) return;
-                        recorded = true;
-                        recordImageStats(responseBytes, true);
-                      };
-                      const onErr = (e) => {
-                        logger.warn("[cache stream error]", e);
-                        try {
-                          if (!res.headersSent) res.writeHead(500);
-                        } catch (_) {}
-                        try {
-                          res.end("Internal error");
-                        } catch (_) {}
-                      };
-                      s.on("error", onErr);
-                      s.on("end", () => {
-                        recordOnce();
-                        logger.info(
-                          `[通信量] ${displayPath} - 送信: ${(responseBytes / 1024).toFixed(1)} KB (元: ${(st.size / 1024).toFixed(1)} KB, 圧縮率: ${((1 - responseBytes / st.size) * 100).toFixed(1)}%, ファイルキャッシュ${range ? "Range" : ""})`
-                        );
-                      });
-                      res.on("close", () => {
-                        try {
-                          s.destroy();
-                        } catch (_) {}
-                      });
-                      return s.pipe(res);
-                    } catch (e) {
-                      logger.warn("[cache stream open error]", e);
-                      try {
-                        if (!res.headersSent) res.writeHead(500);
-                      } catch (_) {}
-                      return res.end("Internal error");
-                    }
-                  }
-                } catch (e) {
-                  logger.warn("[cache read error async]", e); // キャッシュ読み込みエラーは警告ログを出力
-                }
+              await convertAndRespondWithLimit({
+                fullPath,
+                displayPath,
+                cachePath,
+                quality,
+                Photo_Size: photoSize,
+                res,
+                clientIP,
+                originalSize: stat.size,
+                conversionCacheKey: key,
+                conversionSettings,
+                serveCached,
+              });
+            } catch (error) {
+              logger.warn("[画像応答エラー]", error.message);
+              if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+                res.writeHead(500).end("Internal error");
+              } else if (!res.writableEnded && !res.destroyed) {
+                res.destroy();
               }
-
-              // 画像変換を実行（並列制限付き）
-              try {
-                await convertAndRespondWithLimit({
-                  fullPath, // ファイルパス
-                  displayPath, // 表示パス
-                  cachePath: shouldCache ? cachePath : null, // キャッシュパス
-                  quality, // 品質
-                  Photo_Size: photoSize, // 写真サイズ（?w= は表紙用の短い辺）
-                  res, // レスポンス
-                  clientIP, // クライアントIP
-                  originalSize: st.size,
-                  conversionCacheKey: key,
-                }); // 画像変換を実行
-              } catch (e) {
-                logger.warn("[convert error]", e);
-                try {
-                  res.writeHead(500);
-                  res.end("Internal error");
-                } catch (_) {}
-              }
-            })().catch((e) => {
-              logger.warn("[async convert handler error]", e);
-              try {
-                if (!res.headersSent) {
-                  res.writeHead(500);
-                  res.end("Internal error");
-                }
-              } catch (_) {}
-            }); // 即座に非同期関数を実行
-
-            return; // 非同期処理なので即座にレスポンスを返さない
+            }
+            return;
           }
 
           /**
@@ -1627,224 +1178,25 @@ function startWebDAV(activeCacheDir) {
            * 画像以外のファイルやディレクトリに対するWebDAV操作を処理
            */
           try {
-            // logger.info(`[WebDAV] ${req.method} ${displayPath}`); // WebDAVリクエストログ
+            // 書庫の HTML 等を管理画面と同じオリジンで実行させない。
+            res.setHeader("Content-Security-Policy", "sandbox");
+            res.setHeader("X-Content-Type-Options", "nosniff");
 
             // レスポンスオブジェクトの型チェック（WebDAVサーバーとの互換性確保）
             if (typeof res.setHeader === "function") {
               res.setHeader("Connection", "Keep-Alive"); // 接続を保持
               res.setHeader("Keep-Alive", "timeout=120"); // 接続タイムアウトを120秒に設定
               res.setHeader("Accept-Ranges", "bytes"); // バイト単位での範囲リクエストを許可
-              res.setHeader(
-                "Cache-Control", // キャッシュコントロールヘッダーを設定
-                "public, max-age=0, must-revalidate" // キャッシュを有効にして最大キャッシュ時間を0秒に設定し、必ず再検証を要求
-              ); // キャッシュコントロールヘッダーを設定
+              if (isDavRead) {
+                res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+              }
             }
 
-            // WebDAVレスポンスの圧縮処理
-            if (
-              getCompressionEnabled() &&
-              typeof res.setHeader === "function"
-            ) {
-              // 圧縮が有効かどうか
-              const acceptEncoding = req.headers["accept-encoding"] || ""; // accept-encodingヘッダーを取得
-              const supportsGzip = acceptEncoding.includes("gzip"); // gzipがサポートされているかどうか
+            enableWebDavCompression(req, res, getCompressionThreshold, recordTextCompression, getCompressionEnabled());
 
-              if (supportsGzip) {
-                // gzipがサポートされている場合
-                // レスポンスのラッパーを作成して圧縮処理を追加
-                const originalWriteHead = res.writeHead; // レスポンスのwriteHeadメソッド
-                const originalWrite = res.write; // レスポンスのwriteメソッド
-                const originalEnd = res.end; // レスポンスのendメソッド
-
-                let responseData = []; // レスポンスデータ
-                let pendingHeaders = {};
-
-                const getHeaderValue = (headers, name) => {
-                  const lowerName = name.toLowerCase();
-                  for (const [key, value] of Object.entries(headers || {})) {
-                    if (key.toLowerCase() === lowerName) return value;
-                  }
-                  return res.getHeader(name) || "";
-                };
-
-                const writePendingHead = (headers = {}) => {
-                  const mergedHeaders = { ...pendingHeaders, ...headers };
-                  // webdav-server は writeHead を呼ばず statusCode を設定する。
-                  if (res.statusMessage !== undefined) {
-                    return originalWriteHead.call(
-                      res,
-                      res.statusCode,
-                      res.statusMessage,
-                      mergedHeaders
-                    );
-                  }
-                  return originalWriteHead.call(
-                    res,
-                    res.statusCode,
-                    mergedHeaders
-                  );
-                };
-
-                res.writeHead = function (statusCode, statusMessage, headers) {
-                  // レスポンスのwriteHeadメソッド
-                  if (typeof statusMessage === "object") {
-                    headers = statusMessage;
-                    statusMessage = undefined;
-                  }
-                  headers = headers || {}; // ヘッダーを空のオブジェクトに設定
-                  this.statusCode = statusCode;
-                  if (statusMessage !== undefined) this.statusMessage = statusMessage;
-                  pendingHeaders = { ...pendingHeaders, ...headers };
-
-                  // Content-Typeを確認（画像ファイルは除外）
-                  const contentType =
-                    getHeaderValue(pendingHeaders, "content-type") || // content-typeヘッダーを取得
-                    ""; // content-typeヘッダーが存在しない場合は空文字列を設定
-                  const isTextResponse =
-                    contentType.includes("xml") || // xmlが含まれているかどうか
-                    contentType.includes("html") || // htmlが含まれているかどうか
-                    contentType.includes("json") || // jsonが含まれているかどうか
-                    contentType.includes("text"); // textが含まれているかどうか
-
-                  // 画像ファイルは圧縮対象から除外
-                  const isImageResponse =
-                    contentType.includes("image/") || // image/が含まれているかどうか
-                    contentType.includes("video/") || // video/が含まれているかどうか
-                    contentType.includes("audio/") || // audio/が含まれているかどうか
-                    contentType.includes("application/octet-stream"); // application/octet-streamが含まれているかどうか
-
-                  if (isTextResponse && !isImageResponse) {
-                    // テキストレスポンスで画像ファイル以外の場合
-                    // テキストレスポンスで画像ファイル以外の場合は圧縮準備
-                    pendingHeaders["Vary"] = "Accept-Encoding"; // Varyヘッダーを設定
-                  }
-
-                  return this; // end時に圧縮可否を決めてからヘッダーを書き込む
-                };
-
-                res.write = function (chunk, encoding) {
-                  // レスポンスのwriteメソッド
-                  if (chunk) {
-                    // チャンクが存在する場合
-                    responseData.push(
-                      // レスポンスデータにチャンクを追加
-                      Buffer.isBuffer(chunk) // チャンクがバッファの場合
-                        ? chunk // チャンクをそのまま追加
-                        : Buffer.from(chunk, encoding || "utf8") // チャンクを文字列に変換して追加
-                    );
-                  } // チャンクが存在する場合はレスポンスデータにチャンクを追加
-                  return true; // 成功を返す
-                }; // レスポンスのwriteメソッド
-
-                res.end = function (chunk, encoding) {
-                  // レスポンスのendメソッド
-                  // 既にレスポンスが終了している場合は何もしない
-                  if (res.headersSent && res.finished) {
-                    // 既にレスポンスが終了している場合
-                    return; // 何もしない
-                  } // 既にレスポンスが終了している場合は何もしない
-
-                  if (chunk) {
-                    // チャンクが存在する場合
-                    responseData.push(
-                      // レスポンスデータにチャンクを追加
-                      Buffer.isBuffer(chunk) // チャンクがバッファの場合
-                        ? chunk // チャンクをそのまま追加
-                        : Buffer.from(chunk, encoding || "utf8") // チャンクを文字列に変換して追加
-                    );
-                  } // チャンクが存在する場合はレスポンスデータにチャンクを追加
-
-                  if (responseData.length === 0) {
-                    // レスポンスデータが空の場合
-                    if (!res.headersSent) writePendingHead();
-                    return originalEnd.call(this); // レスポンスのendメソッドを呼び出す
-                  } // レスポンスデータが空の場合はレスポンスのendメソッドを呼び出す
-
-                  const fullData = Buffer.concat(responseData); // レスポンスデータをバッファに結合
-                  const contentType =
-                    getHeaderValue(pendingHeaders, "content-type") || ""; // コンテントタイプを取得
-                  const isTextResponse =
-                    contentType.includes("xml") || // xmlが含まれているかどうか
-                    contentType.includes("html") || // htmlが含まれているかどうか
-                    contentType.includes("json") || // jsonが含まれているかどうか
-                    contentType.includes("text"); // textが含まれているかどうか
-
-                  // 画像ファイルは圧縮対象から除外
-                  const isImageResponse =
-                    contentType.includes("image/") || // image/が含まれているかどうか
-                    contentType.includes("video/") || // video/が含まれているかどうか
-                    contentType.includes("audio/") || // audio/が含まれているかどうか
-                    contentType.includes("application/octet-stream"); // application/octet-streamが含まれているかどうか
-
-                  // 最小サイズ制限（1KB未満は圧縮しない）
-                  const MIN_COMPRESS_SIZE = 1024; // 最小サイズ制限（1KB未満は圧縮しない）
-                  if (
-                    !isTextResponse ||
-                    isImageResponse ||
-                    fullData.length < MIN_COMPRESS_SIZE
-                  ) {
-                    // テキストレスポンスで画像ファイル以外の場合は圧縮スキップ
-                    // logger.info(`[圧縮スキップ] ${displayPath} - 条件未満: テキスト=${isTextResponse}, 画像=${isImageResponse}, サイズ=${fullData.length}`); // 圧縮スキップログ
-                    if (!res.headersSent) writePendingHead();
-                    return originalEnd.call(this, fullData); // レスポンスのendメソッドを呼び出す
-                  } // テキストレスポンスで画像ファイル以外の場合は圧縮スキップ
-
-                  // 圧縮処理
-                  zlib.gzip(
-                    fullData, // 圧縮対象データ
-                    GZIP_OPTIONS,
-                    (err, compressed) => {
-                      // 圧縮処理
-                      if (res.headersSent && res.finished) return; // レスポンスが既に終了している場合は何もしない
-
-                      if (err) {
-                        // 圧縮エラーの場合
-                        logger.warn(
-                          `[圧縮エラー] ${displayPath}: ${err.message}`
-                        ); // 圧縮エラーログ
-                        if (!res.headersSent) writePendingHead();
-                        return originalEnd.call(this, fullData); // レスポンスのendメソッドを呼び出す
-                      } // 圧縮エラーの場合はレスポンスのendメソッドを呼び出す
-
-                      // 圧縮効果の確認
-                      const compressionRatio =
-                        compressed.length / fullData.length; // 圧縮率
-                      const threshold = getCompressionThreshold(); // 圧縮閾値
-                      // logger.info(`[圧縮結果] ${displayPath} - 圧縮率: ${(compressionRatio * 100).toFixed(1)}%, 閾値: ${(threshold * 100).toFixed(1)}%`); // 圧縮結果ログ
-
-                      if (compressionRatio < threshold) {
-                        // 圧縮率が閾値未満の場合
-                        // 圧縮レスポンスの送信
-                        const gzipHeaders = {
-                          ...pendingHeaders,
-                          "Content-Encoding": "gzip",
-                          "Content-Length": compressed.length,
-                          Vary: "Accept-Encoding",
-                        };
-                        // logger.info(`[圧縮適用] ${displayPath} サイズ: ${fullData.length} → ${compressed.length} bytes (圧縮率: ${(compressionRatio * 100).toFixed(1)}%)`); // 圧縮適用ログ
-                        try {
-                          recordTextCompression({
-                            originalBytes: fullData.length,
-                            optimizedBytes: compressed.length,
-                          });
-                        } catch (_) {}
-                        logger.info(
-                          `[通信量] ${displayPath} - 送信: ${(compressed.length / 1024).toFixed(1)} KB (元: ${(fullData.length / 1024).toFixed(1)} KB, 圧縮率: ${((1 - compressed.length / fullData.length) * 100).toFixed(1)}%, gzip圧縮)`
-                        );
-                        if (!res.headersSent) writePendingHead(gzipHeaders);
-                        originalEnd.call(this, compressed); // レスポンスのendメソッドを呼び出す
-                      } else {
-                        // 圧縮率が閾値以上の場合
-                        // logger.info(`[圧縮スキップ] ${displayPath} - 圧縮効果が不十分: ${(compressionRatio * 100).toFixed(1)}% >= ${(threshold * 100).toFixed(1)}%`); // 圧縮スキップログ
-                        if (!res.headersSent) writePendingHead();
-                        originalEnd.call(this, fullData); // レスポンスのendメソッドを呼び出す
-                      } // 圧縮率が閾値以上の場合はレスポンスのendメソッドを呼び出す
-                    }
-                  );
-                }; // レスポンスのendメソッド
-              } // gzipがサポートされている場合は圧縮処理を実行
-            }
-
+            // The HTTP layer has already applied access control. The DAV library uses its default user.
+            delete req.headers.authorization;
+            req.url = encodeDavPath(displayPath);
             server.executeRequest(req, res); // リクエストを実行
           } catch (e) {
             logger.error("WebDAV error", e); // WebDAVエラーログ
@@ -1882,20 +1234,21 @@ function startWebDAV(activeCacheDir) {
         if (err && err.code === "EADDRINUSE") {
           // ポートが既に使用されている場合
           logger.error(
-            `ポート ${PORT} は既に使用されています。サーバーの起動をスキップします。`
+            `ポート ${PORT} は既に使用されています。`
           ); // ポートが既に使用されている場合のエラーログ
         } else {
           // エラーの場合
           const serverType = useHTTPS ? "HTTPS" : "HTTP";
           logger.error(`${serverType} server error`, err); // HTTP/HTTPSサーバーエラーログ
         }
+        if (!httpServer.listening) process.exit(1);
       });
 
       /**
        * HTTP/HTTPSサーバーの起動
        * 指定されたポートでサーバーを起動し、起動完了をログ出力
        */
-      httpServer.listen(PORT, () => {
+      httpServer.listen({ port: PORT, host: process.env.WEBDAV_LISTEN_HOST }, () => {
         const protocol = useHTTPS ? "https" : "http";
         logger.info(`✅ WebDAV 起動: ${protocol}://localhost:${PORT}/`); // WebDAV起動ログ
         if (useHTTPS) {
@@ -1913,6 +1266,7 @@ function startWebDAV(activeCacheDir) {
             getCompressionEnabled() ? "有効" : "無効"
           } / 圧縮閾値=${(getCompressionThreshold() * 100).toFixed(1)}%`
         ); // 圧縮機能ログ
+        onListening?.(httpServer);
       });
     }
   );

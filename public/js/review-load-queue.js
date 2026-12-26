@@ -15,35 +15,43 @@
 })(typeof window !== "undefined" ? window : this, function () {
   /**
    * @param {number} concurrency 同時に loadSlot が未完了でいられる数
-   * @param {(slot: unknown, done: () => void) => void} loadSlot
+   * @param {(slot: unknown, done: () => void) => (void | (() => void))} loadSlot 取消可能なら中断関数を返す。
    */
   function createPageLoadQueue(concurrency, loadSlot) {
     const limit = Math.max(1, Number(concurrency) || 1);
-    let active = 0;
-    let generation = 0;
+    const active = new Set();
     /** @type {{ slot: unknown, onSettled?: () => void }[]} */
     const queue = [];
 
     function pump() {
-      while (active < limit && queue.length) {
+      while (active.size < limit && queue.length) {
         const job = queue.shift();
-        const gen = generation;
-        active += 1;
-        let finished = false;
+        active.add(job);
         const done = () => {
-          if (finished) return;
-          finished = true;
+          if (!active.delete(job)) return;
           if (job.onSettled) job.onSettled();
-          if (gen !== generation) return;
-          active -= 1;
           pump();
         };
         try {
-          loadSlot(job.slot, done);
+          job.abort = loadSlot(job.slot, done);
         } catch (_) {
           done();
         }
       }
+    }
+
+    // 先に待ち行列を整理し、取消中の完了通知で古いジョブを開始させない。
+    function cancelWhere(matches, clearAll = false) {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (matches(queue[i].slot)) queue.splice(i, 1);
+      }
+      for (const job of active) {
+        if (!matches(job.slot)) continue;
+        if (typeof job.abort !== "function" && !clearAll) continue;
+        active.delete(job);
+        if (typeof job.abort === "function") job.abort();
+      }
+      pump();
     }
 
     return {
@@ -58,17 +66,15 @@
         else queue.push(job);
         pump();
       },
-      /** リーダー破棄時。未開始ジョブを捨て、完了コールバックが pump しないように世代を進める。 */
+      cancelWhere,
       clear() {
-        generation += 1;
-        queue.length = 0;
-        active = 0;
+        cancelWhere(() => true, true);
       },
       pendingCount() {
         return queue.length;
       },
       activeCount() {
-        return active;
+        return active.size;
       },
     };
   }
@@ -201,6 +207,92 @@
     };
   }
 
+  // フォルダ名の末尾にある巻番号だけを扱う。作品名中の数字や日付で別作品へ進めない。
+  function volumePart(path) {
+    const parts = path.split("/");
+    const name = parts.pop().normalize("NFKC").trim().replace(/\s*(?:\(完(?:結)?\)|\[完(?:結)?\])$/, "");
+    const parent = parts.join("/");
+    const marked = name.match(/^(.*?)(?:第\s*)?(\d+(?:\.\d+)?)\s*巻$/u)
+      || name.match(/^(.*?)(?:\bvol(?:ume)?\.?|巻)\s*(\d+(?:\.\d+)?)$/iu);
+    if (marked) {
+      const title = marked[1].trim();
+      if (title || parent) return { parent, title, number: Number(marked[2]) };
+    }
+    if (parent) {
+      const numbered = name.match(/^(?:(.+?)\s+)?(\d{1,3}(?:\.\d+)?)$/);
+      if (numbered && (!numbered[1] || numbered[1] === parts.at(-1).normalize("NFKC"))) {
+        return { parent, title: numbered[1] || "", number: Number(numbered[2]) };
+      }
+    }
+    return null;
+  }
+
+  function adjacentVolumes(path, listing) {
+    const here = volumePart(path);
+    if (!here || listing.path !== here.parent || listing.dirTruncated) return {};
+    const volumes = new Map();
+    for (const dir of listing.dirs) {
+      if (dir.path !== (here.parent ? here.parent + "/" : "") + dir.name) continue;
+      const part = volumePart(dir.path);
+      if (!part || part.parent !== here.parent || part.title !== here.title) continue;
+      // 同じ巻の別版がある場合は、どちらかを勝手に選ばない。
+      volumes.set(part.number, volumes.has(part.number) ? null : dir);
+    }
+    if (volumes.get(here.number)?.path !== path) return {};
+    const numbers = [...volumes.keys()].sort((a, b) => a - b);
+    const index = numbers.indexOf(here.number);
+    return {
+      previous: volumes.get(numbers[index - 1]) || null,
+      next: volumes.get(numbers[index + 1]) || null,
+    };
+  }
+
+  // 「最近読んだ作品」は読書位置から独立させ、削除や記録停止でも続きから読めるようにする。
+  function createRecentStore(storage) {
+    const key = "review.recentReads";
+    const pausedKey = "review.recentPaused";
+    const limit = 20;
+    function read() {
+      const raw = storage.getItem(key);
+      try {
+        if (raw === null) {
+          // 旧版の保存順を初回だけ利用。日時と総枚数は不明なので補わない。
+          const order = JSON.parse(storage.getItem("review.progressOrder") || "[]");
+          if (!Array.isArray(order)) return [];
+          return order.filter(path => typeof path === "string").slice(-limit).reverse()
+            .map(path => ({ path, index: Number(storage.getItem("review.progress." + path)) || 0 }));
+        }
+        const rows = JSON.parse(raw);
+        return Array.isArray(rows) ? rows.filter(row => typeof row?.path === "string" &&
+          Number.isSafeInteger(row.index) && row.index >= 0).slice(0, limit) : [];
+      } catch (_) {
+        return [];
+      }
+    }
+    const write = rows => storage.setItem(key, JSON.stringify(rows));
+    const enabled = () => storage.getItem(pausedKey) !== "1";
+    return {
+      read,
+      enabled,
+      setEnabled(value) {
+        if (!value && storage.getItem(key) === null) write(read());
+        storage.setItem(pausedKey, value ? "0" : "1");
+      },
+      record(path, index, total) {
+        if (!enabled()) return;
+        const rows = read().filter(row => row.path !== path);
+        rows.unshift({ path, index, total, time: Date.now() });
+        write(rows.slice(0, limit));
+      },
+      remove(path) {
+        write(read().filter(row => row.path !== path));
+      },
+      clear() {
+        write([]);
+      },
+    };
+  }
+
   /**
    * リーダー進捗の localStorage。件数上限を超えたら最も使っていないパスから捨てる。
    * @param {Storage|{ getItem: Function, setItem: Function, removeItem: Function, key?: Function, length?: number }} storage
@@ -279,6 +371,9 @@
     normalizeReaderPageFit,
     truncationNotice,
     browseUiContract,
+    volumePart,
+    adjacentVolumes,
+    createRecentStore,
     createProgressStore,
   };
 });

@@ -9,6 +9,10 @@ const stream = require("stream"); // ストリーム処理 - PassThrough、pipel
 const { promisify } = require("util"); // コールバック→Promise変換 - 非同期処理の統一化、pipelineのPromise化
 const { execFile, spawn } = require("child_process"); // 外部プロセス実行 - ImageMagick等の外部コマンド呼び出し、フォールバック処理
 const zlib = require("zlib"); // レスポンス圧縮処理 - gzip/deflate圧縮
+const { validateRestartSettings } = require("./.core/server-tls");
+const { flushStats } = require("./.core/stats");
+const { registerServer } = require("./scripts/server-control");
+const { createRestartSchedule, trackServer } = require("./scripts/server-lifecycle");
 
 // 外部ライブラリ（Node.jsの標準ライブラリを使用していないもの）
 const sharp = require("sharp"); // 高性能画像変換ライブラリ - libvipsベース、WebP/JPEG/PNG変換、メタデータ取得、回転補正
@@ -19,7 +23,7 @@ const { LRUCache } = require("lru-cache"); // LRUキャッシュ実装 - メモ�
 const config = require("./.core/config");
 const {
   logger,
-  getDynamicConfig,
+  getRestartConfig,
   loadConfig,
   getCompressionEnabled,
   getCompressionThreshold,
@@ -165,53 +169,75 @@ configureSharp();
 // キャッシュシステムの初期化
 const activeCacheDir = initializeCacheSystem();
 
-/**
- * 自動再起動機能
- * 特定時刻にプロセスを再起動してメモリリークやリソース問題を防止
- * 
- * 設定方法:
- * - 環境変数 RESTART_TIME: "03:00" (24時間形式、日本時間)
- * - 環境変数 RESTART_ENABLED: "true" (再起動機能の有効/無効)
- * 
- * 技術的詳細:
- * - 毎分チェック: 現在時刻が設定時刻と一致するかチェック
- * - グレースフルシャットダウン: 既存接続の完了を待ってから再起動
- * - ログ出力: 再起動予告と実行ログの記録
- */
-const RESTART_ENABLED = process.env.RESTART_ENABLED === "true";
-const RESTART_TIME = process.env.RESTART_TIME || "12:10"; // デフォルト: 午前3時
+let webdavListener;
+let transitioning = false;
+let stopRequested = false;
 
-let restartScheduled = false; // 重複再起動防止フラグ
+const restartSchedule = createRestartSchedule({
+  onNotice: (time) => logger.info(`[再起動予告] 5分後に自動再起動を実行します (${time} JST)`),
+  onRestart: () => transitionServer(true),
+});
 
-if (RESTART_ENABLED) {
-  logger.info(`[再起動機能] 有効 - 再起動時刻: ${RESTART_TIME} (JST)`);
+function configureRestartSchedule() {
+  const { RESTART_ENABLED: enabled, RESTART_TIME: time } = webdavListener.restartConfig;
+  if (enabled) logger.info(`[再起動機能] 有効 - 予告時刻: ${time} (JST)`);
+  else logger.info("[再起動機能] 無効 (RESTART_ENABLED=false または未設定)");
+  restartSchedule.configure(enabled, time);
+}
 
-  // 毎分、再起動時刻をチェック
-  setInterval(() => {
-    const now = new Date();
-    const jstTime = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Tokyo" }));
-    const currentTime = jstTime.toTimeString().slice(0, 5); // "HH:MM"形式
+async function bindWebdav(prepared) {
+  const listening = new Promise((resolve) => startWebDAV(activeCacheDir, resolve, prepared));
+  // startWebDAV の同期設定読込み直後に、待受と同じ設定を確定する。
+  const restartConfig = prepared?.settings ?? getRestartConfig();
+  const server = await listening;
+  webdavListener = { port: server.address().port, drain: trackServer(server), restartConfig };
+}
 
-    if (currentTime === RESTART_TIME && !restartScheduled) {
-      restartScheduled = true;
-      logger.info(`[再起動予告] 5分後に自動再起動を実行します (${currentTime})`);
+async function drainWebdav() {
+  if (await webdavListener.drain()) {
+    logger.warn("[受付停止] 転送待機期限に達したため、残りの接続を終了しました");
+  }
+}
 
-      // 5分後に再起動を実行
-      setTimeout(() => {
-        logger.info("[再起動実行] 自動再起動を開始します...");
-
-        // グレースフルシャットダウン: 既存の接続が完了するまで待機
-        process.exit(0); // 正常終了（PM2等のプロセス管理ツールが自動再起動）
-      }, 5 * 1000); // 5分 = 5 * 60 * 1000ms
+async function transitionServer(restart) {
+  if (!restart) {
+    stopRequested = true;
+    restartSchedule.stop();
+  }
+  if (transitioning) return;
+  let prepared;
+  if (restart) {
+    try {
+      prepared = validateRestartSettings();
+    } catch (error) {
+      logger.warn("[再起動見送り]", error.message);
+      return;
     }
+  }
+  transitioning = true;
 
-    // 再起動時刻を過ぎたらフラグをリセット（翌日の再起動準備）
-    if (currentTime !== RESTART_TIME) {
-      restartScheduled = false;
+  try {
+    logger.info(restart ? "[再起動実行] 新規受付を停止し、転送完了を待ちます" : "[受付停止] 転送完了を待ちます");
+    await drainWebdav();
+    if (!stopRequested) {
+      await bindWebdav(prepared);
+      if (!stopRequested) {
+        configureSharp();
+        reinitializeConcurrency();
+        configureRestartSchedule();
+        return;
+      }
+      // 再待受の開始中に手動停止が届いた場合は、新しい待受も閉じる。
+      await drainWebdav();
     }
-  }, 6 * 1000); // 1分間隔でチェック
-} else {
-  logger.info("[再起動機能] 無効 (RESTART_ENABLED=false または未設定)");
+    await flushStats();
+    process.exit(0);
+  } catch (error) {
+    logger.error("[停止または再起動失敗]", error.message);
+    process.exit(1);
+  } finally {
+    transitioning = false;
+  }
 }
 
 /**
@@ -227,13 +253,25 @@ setInterval(() => {
     configureSharp();
     reinitializeConcurrency();
   }
-}, CONFIG_WATCH_INTERVAL);
+}, CONFIG_WATCH_INTERVAL).unref();
 logger.info(
   `[設定監視開始] config.json を ${CONFIG_WATCH_INTERVAL / 1000}秒間隔で監視中`
 );
 
-/**
- * メインループ: 単一サーバーの起動
- * config.txtの設定でWebDAVサーバーを起動
- */
-startWebDAV(activeCacheDir);
+// 登録はプロセスにつき一度。計画再起動で待受やポートが変わっても制御は同じ登録を使用する。
+async function start() {
+  await bindWebdav();
+  await registerServer({
+    getStatus: () => ({
+      port: webdavListener.port,
+      state: stopRequested ? "stopping" : transitioning ? "restarting" : "listening",
+    }),
+    onStop: () => transitionServer(false),
+  });
+  if (!stopRequested) configureRestartSchedule();
+}
+
+start().catch((error) => {
+  logger.error("[起動失敗]", error.message);
+  process.exit(1);
+});

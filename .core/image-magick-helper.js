@@ -1,22 +1,15 @@
 // === ImageMagick処理共通ヘルパーモジュール ===
 // ImageMagick処理の重複コードを削減するための共通関数群
 
-const fs = require("fs");
 const path = require("path");
-const stream = require("stream");
-const { promisify } = require("util");
 const { spawn } = require("child_process");
 const {
-  logger,
   getMagickCommand,
-  getImageMode,
   getWebpEffort,
   getWebpEffortFast,
   getWebpPreset,
   getWebpReductionEffort,
 } = require("./config");
-
-const pipeline = promisify(stream.pipeline);
 
 /**
  * Content-Typeをファイル拡張子から取得
@@ -31,6 +24,7 @@ function getContentTypeFromPath(filePath) {
     ".png": "image/png",
     ".gif": "image/gif",
     ".webp": "image/webp",
+    ".avif": "image/avif",
     ".bmp": "image/bmp",
     ".tiff": "image/tiff",
     ".tif": "image/tiff",
@@ -41,57 +35,14 @@ function getContentTypeFromPath(filePath) {
 }
 
 /**
- * 元画像を直接送信する共通処理
- * @param {Object} params - パラメータ
- * @param {string} params.fullPath - 元画像のフルパス
- * @param {string} params.displayPath - 表示用パス
- * @param {Object} params.res - HTTPレスポンスオブジェクト
- * @param {number} params.originalSize - 元画像サイズ
- * @param {Function} params.statsRecorder - 統計記録関数
- * @param {Function} params.resolve - Promise resolve関数
- * @param {Function} params.reject - Promise reject関数
- */
-function sendOriginalImage({
-  fullPath,
-  displayPath,
-  res,
-  originalSize,
-  statsRecorder,
-  resolve,
-  reject,
-}) {
-  const contentType = getContentTypeFromPath(fullPath);
-
-  if (!res.headersSent) {
-    res.setHeader("Content-Type", contentType);
-  }
-
-  const fileStream = fs.createReadStream(fullPath);
-  fileStream.pipe(res);
-
-  fileStream.on("error", (streamErr) => {
-    logger.error(`[元画像送信失敗] ${displayPath}: ${streamErr.message}`);
-    if (!res.headersSent) res.writeHead(500);
-    res.end("Failed to read original image");
-    return reject(streamErr);
-  });
-
-  fileStream.on("end", () => {
-    logger.info(`[変換完了(元画像)] ${displayPath}`);
-    if (statsRecorder) statsRecorder.record(originalSize);
-    res.end();
-    return resolve();
-  });
-}
-
-/**
  * ImageMagickリサイズオプションを生成
  * @param {number|null} Photo_Size - リサイズサイズ
  * @param {boolean} isFast - 高速処理モードかどうか
  * @param {string} fullPath - ファイルパス（メタデータ取得用、オプション）
+ * @param {AbortSignal} signal - リクエスト切断時のキャンセル（オプション）
  * @returns {Promise<string[]>} リサイズオプション配列
  */
-async function buildResizeOptions(Photo_Size, isFast, fullPath = null) {
+async function buildResizeOptions(Photo_Size, isFast, fullPath = null, signal) {
   if (!Photo_Size) return [];
 
   if (isFast) {
@@ -110,12 +61,13 @@ async function buildResizeOptions(Photo_Size, isFast, fullPath = null) {
         "-format",
         "%wx%h",
         fullPath,
-      ]);
+      ], { signal });
       let identifyOutput = "";
 
       identifyCmd.stdout.on("data", (chunk) => {
         identifyOutput += chunk.toString();
       });
+      identifyCmd.stderr?.resume();
 
       return new Promise((resolve) => {
         identifyCmd.on("close", (code) => {
@@ -135,8 +87,8 @@ async function buildResizeOptions(Photo_Size, isFast, fullPath = null) {
           }
         });
         identifyCmd.on("error", () => {
-          // エラー時は幅基準
-          resolve(["-resize", `${Photo_Size}x`]);
+          // キャンセル時は子プロセスの close を待つ。
+          if (!signal?.aborted) resolve(["-resize", `${Photo_Size}x`]);
         });
       });
     } catch (e) {
@@ -150,22 +102,23 @@ async function buildResizeOptions(Photo_Size, isFast, fullPath = null) {
  * ImageMagick WebPオプションを生成
  * @param {number} quality - WebP品質
  * @param {boolean} isFast - 高速処理モードかどうか
+ * @param {object} [conversionSettings] - 受付時のWebP設定
  * @returns {string[]} WebPオプション配列
  */
-function buildWebpOptions(quality, isFast) {
-  const effortVal = isFast ? getWebpEffortFast() : getWebpEffort();
-  const presetVal = getWebpPreset();
-  const reductionEffortVal = getWebpReductionEffort();
-
+function buildWebpOptions(quality, isFast, {
+  webpEffort = isFast ? getWebpEffortFast() : getWebpEffort(),
+  webpPreset = getWebpPreset(),
+  webpReductionEffort = getWebpReductionEffort(),
+} = {}) {
   const options = [
     "-quality",
     `${quality}`,
     "-define",
-    `webp:effort=${effortVal}`,
+    `webp:effort=${webpEffort}`,
     "-define",
-    `webp:preset=${presetVal}`,
+    `webp:preset=${webpPreset}`,
     "-define",
-    `webp:reduction-effort=${reductionEffortVal}`,
+    `webp:reduction-effort=${webpReductionEffort}`,
     "-define",
     "webp:near-lossless=false",
   ];
@@ -185,102 +138,62 @@ function buildWebpOptions(quality, isFast) {
  * @param {number|null} params.Photo_Size - リサイズサイズ
  * @param {number} params.quality - WebP品質
  * @param {boolean} params.isFast - 高速処理モードかどうか
+ * @param {object} [params.conversionSettings] - 受付時のWebP設定
  * @param {boolean} params.useAdvancedOptions - 高度なWebPオプションを使用するか
- * @returns {Object} { magick, resizeOpt } - ImageMagickプロセスとリサイズオプション
+ * @param {AbortSignal} params.signal - リクエスト切断時のキャンセル（オプション）
+ * @returns {Promise<Object>} プロセスと終了結果を待つ Promise
  */
 async function spawnImageMagick({
   fullPath,
   Photo_Size,
   quality,
   isFast,
+  conversionSettings,
   useAdvancedOptions = false,
+  signal,
 }) {
-  const resizeOpt = await buildResizeOptions(Photo_Size, isFast, fullPath);
+  signal?.throwIfAborted();
+  const resizeOpt = await buildResizeOptions(Photo_Size, isFast, fullPath, signal);
+  signal?.throwIfAborted();
 
   let magickArgs = [fullPath, ...resizeOpt];
 
   if (useAdvancedOptions) {
     // HEIC処理など、高度なWebPオプションを使用
-    const webpOptions = buildWebpOptions(quality, isFast);
+    const webpOptions = buildWebpOptions(quality, isFast, conversionSettings);
     magickArgs = [...magickArgs, ...webpOptions, "webp:-"];
   } else {
     // シンプルなフォールバック処理
     magickArgs = [...magickArgs, "-quality", `${quality}`, "webp:-"];
   }
 
-  const magick = spawn(getMagickCommand(), magickArgs);
+  const command = getMagickCommand();
+  const magick = signal
+    ? spawn(command, magickArgs, { signal })
+    : spawn(command, magickArgs);
 
-  return { magick, resizeOpt };
-}
-
-/**
- * ImageMagickプロセスのエラーハンドリングを設定
- * @param {Object} params - パラメータ
- * @param {Object} params.magick - ImageMagickプロセス
- * @param {string} params.fullPath - 入力画像パス
- * @param {string} params.displayPath - 表示用パス
- * @param {Object} params.res - HTTPレスポンスオブジェクト
- * @param {number} params.originalSize - 元画像サイズ
- * @param {Function} params.statsRecorder - 統計記録関数
- * @param {Function} params.resolve - Promise resolve関数
- * @param {Function} params.reject - Promise reject関数
- */
-function setupImageMagickErrorHandling({
-  magick,
-  fullPath,
-  displayPath,
-  res,
-  originalSize,
-  statsRecorder,
-  resolve,
-  reject,
-}) {
-  magick.on("error", (err) => {
-    logger.error(`[ImageMagick変換失敗] ${fullPath}: ${err}`);
-    logger.info(`[ImageMagick失敗→元画像送信] ${displayPath}`);
-    sendOriginalImage({
-      fullPath,
-      displayPath,
-      res,
-      originalSize,
-      statsRecorder,
-      resolve,
-      reject,
+  // spawn 自体の失敗も呼び出し元が stdout を読み始める前に捕捉する。
+  const processClose = new Promise((resolve) => {
+    let processError;
+    magick.on("error", (error) => {
+      processError ??= error;
+      magick.stdout.destroy();
+    });
+    magick.once("close", (code, exitSignal) => {
+      if (!processError && (code !== 0 || exitSignal)) {
+        processError = new Error(`ImageMagick exited with ${exitSignal ?? code}`);
+      }
+      resolve(processError);
     });
   });
-}
+  magick.stderr?.resume();
 
-/**
- * Premature closeエラーの処理
- * @param {Error} e - エラーオブジェクト
- * @param {Object} magick - ImageMagickプロセス
- * @param {string} displayPath - 表示用パス
- * @param {string} context - コンテキスト（ログ用）
- * @returns {boolean} Premature closeエラーかどうか
- */
-function handlePrematureClose(e, magick, displayPath, context = "") {
-  if (e.message && e.message.includes("Premature close")) {
-    logger.info(`[${context} Premature close] ${displayPath}: ${e.message}`);
-    if (magick && !magick.killed) {
-      try {
-        magick.kill("SIGTERM");
-        logger.info(`[ImageMagick強制終了(Premature close)] ${displayPath}`);
-      } catch (killErr) {
-        logger.warn(`[プロセス終了エラー] ${displayPath}: ${killErr.message}`);
-      }
-    }
-    return true;
-  }
-  return false;
+  return { magick, processClose };
 }
 
 module.exports = {
   getContentTypeFromPath,
-  sendOriginalImage,
   buildResizeOptions,
   buildWebpOptions,
   spawnImageMagick,
-  setupImageMagickErrorHandling,
-  handlePrematureClose,
-  pipeline,
 };

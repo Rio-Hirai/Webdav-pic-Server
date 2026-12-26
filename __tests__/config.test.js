@@ -52,6 +52,18 @@ describe("Config Validation (設定検証)", () => {
     expect(getDynamicConfig("COMPRESSION_ENABLED", true)).toBe(true); // フォールバック
   });
 
+  test("設定画面の許可LANはプライベートIPv4サブネットに限る", () => {
+    expect(getDynamicConfig("SETTINGS_LAN_SUBNET")).toBe("");
+    for (const subnet of ["192.168.3.0/24", "10.0.0.0/8", "172.16.0.0/12", "192.168.3.3/32"]) {
+      process.env.SETTINGS_LAN_SUBNET = subnet;
+      expect(getDynamicConfig("SETTINGS_LAN_SUBNET")).toBe(subnet);
+    }
+    for (const subnet of ["0.0.0.0/0", "203.0.113.0/24", "192.168.0.0/15", "10.0.0.0/7", "192.168.3.256/24", "192.168.3.0/33", "::1/128"]) {
+      process.env.SETTINGS_LAN_SUBNET = subnet;
+      expect(getDynamicConfig("SETTINGS_LAN_SUBNET")).toBe("");
+    }
+  });
+
   test("浮動小数点値を検証すること", () => {
     process.env.COMPRESSION_THRESHOLD = "0.5";
     expect(getDynamicConfig("COMPRESSION_THRESHOLD", 0.1)).toBe(0.5);
@@ -84,7 +96,7 @@ describe("Config Validation (設定検証)", () => {
 
   /**
    * フィクスチャ: 既存 MAX_CONCURRENCY=8 が正当。100 は 1-32 外なので 8 に戻す。
-   * 既存も 99 ならハードコード既定 16。未知キーは維持。
+   * 既存も 99 ならハードコード既定 16。画面の管理対象外の既存値は保持する。
    */
   test("sanitizeConfigForSave は範囲外を既存値、既存も不正なら既定へ戻すこと", () => {
     const { sanitizeConfigForSave } = config;
@@ -102,8 +114,15 @@ describe("Config Validation (設定検証)", () => {
     );
     expect(bothInvalid.MAX_CONCURRENCY).toBe(16);
 
-    const unknown = sanitizeConfigForSave({ CUSTOM_FLAG: "keep" }, {});
-    expect(unknown.CUSTOM_FLAG).toBe("keep");
+    const patch = sanitizeConfigForSave(
+      { DEFAULT_QUALITY: 80, SSL_CERT_PATH: "other.pem", CUSTOM_FLAG: "other" },
+      { SSL_CERT_PATH: "original.pem", CUSTOM_FLAG: "keep" }
+    );
+    expect(patch).toEqual({
+      DEFAULT_QUALITY: 80,
+      SSL_CERT_PATH: "original.pem",
+      CUSTOM_FLAG: "keep",
+    });
   });
 
   test.each([
@@ -122,5 +141,35 @@ describe("Config Validation (設定検証)", () => {
       process.env[key] = String(invalid);
       expect(config[getter]()).toBe(fallback);
     }
+  });
+
+  test.each([
+    ["DEFAULT_QUALITY", 10, 100],
+    ["CACHE_TTL_MS", 60_000, 86_400_000],
+    ["CACHE_MIN_SIZE", 1024, 104_857_600],
+    ["RATE_LIMIT_WINDOW_MS", 1_000, 300_000],
+    ["PORT", 0, 65_535],
+  ])("%s はフォーム・保存・実行で同じ上下限を使う", (key, min, max) => {
+    const { rules } = config.getSettingsState({}, config.getRestartConfig());
+    expect(rules[key]).toMatchObject({ min, max });
+    for (const value of [min, max]) {
+      expect(config.sanitizeConfigForSave({ [key]: value })[key]).toBe(value);
+      process.env[key] = String(value);
+      expect(getDynamicConfig(key)).toBe(value);
+    }
+    for (const value of [min - 1, min + 0.5, max + 1]) {
+      expect(config.sanitizeConfigForSave({ [key]: value }, { [key]: max })[key]).toBe(max);
+      process.env[key] = String(value);
+      expect(getDynamicConfig(key)).toBe(rules[key].default);
+    }
+  });
+
+  test("圧縮閾値0と正規化済みの自動再起動時刻をそのまま実行時に使用する", () => {
+    const saved = config.sanitizeConfigForSave({ COMPRESSION_THRESHOLD: 0, RESTART_TIME: "3:15" });
+    expect(saved).toEqual({ COMPRESSION_THRESHOLD: 0, RESTART_TIME: "03:15" });
+    process.env.COMPRESSION_THRESHOLD = String(saved.COMPRESSION_THRESHOLD);
+    process.env.RESTART_TIME = "3:15";
+    expect(config.getCompressionThreshold()).toBe(0);
+    expect(config.getRestartConfig().RESTART_TIME).toBe("03:15");
   });
 });

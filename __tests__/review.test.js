@@ -39,6 +39,17 @@ describe("review helpers", () => {
     );
   });
 
+  test.each([
+    ["review/1.jpg", "/%72eview/1.jpg"],
+    ["setting/1.jpg", "/%73etting/1.jpg"],
+    ["icons/1.jpg", "/%69cons/1.jpg"],
+    ["work/review/1.jpg", "/work/review/1.jpg"],
+    ["reviewed/1.jpg", "/reviewed/1.jpg"],
+    ["Review/1.jpg", "/Review/1.jpg"],
+  ])("画像 URL を生成する (%s)", (relativePath, expected) => {
+    expect(toUrlPath(relativePath)).toBe(expected);
+  });
+
   test("ROOT 外パスは拒否する", () => {
     const root = path.resolve("/tmp/review-root");
     expect(resolveUnderRoot(root, "../outside")).toBeNull();
@@ -376,4 +387,10 @@ describe("browseDirectory", () => {
     ]);
     expect(data.dirs).toEqual([]);
   });
+});
+test("ドライブ直下と通常フォルダのどちらも書庫ルートにできる", () => {
+  expect(resolveUnderRoot("X:/", "books/volume", path.win32)).toBe("X:\\books\\volume");
+  expect(resolveUnderRoot("X:/Shelf/", "books/volume", path.win32)).toBe("X:\\Shelf\\books\\volume");
+  expect(resolveUnderRoot("X:/Shelf", "../same-prefix", path.win32)).toBeNull();
+  expect(resolveUnderRoot("/tmp/library", "books", path.posix)).toBe("/tmp/library/books");
 });

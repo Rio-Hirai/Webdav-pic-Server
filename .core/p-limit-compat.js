@@ -4,39 +4,62 @@ function validateConcurrency(concurrency) {
   }
 }
 
-function pLimit(concurrency) {
+function pLimit(concurrency, { getBackgroundConcurrency = (total) => total } = {}) {
   validateConcurrency(concurrency);
 
   const queue = [];
+  const backgroundQueue = [];
   let activeCount = 0;
+  let activeBackgroundCount = 0;
 
   const drain = () => {
-    while (activeCount < concurrency && queue.length > 0) {
-      queue.shift()();
+    while (activeCount < concurrency) {
+      const job = queue.shift() ?? (activeBackgroundCount < getBackgroundConcurrency(concurrency)
+        ? backgroundQueue.shift()
+        : undefined);
+      if (!job) break;
+      run(job);
     }
   };
 
-  const run = async (fn, resolve, args) => {
+  const run = async ({ fn, args, background, resolve, reject }) => {
     activeCount++;
+    if (background) activeBackgroundCount++;
     try {
       resolve(await fn(...args));
     } catch (error) {
-      resolve(Promise.reject(error));
+      reject(error);
     } finally {
       activeCount--;
+      if (background) activeBackgroundCount--;
       drain();
     }
   };
 
-  const enqueue = (fn, resolve, args) => {
-    queue.push(run.bind(undefined, fn, resolve, args));
-    drain();
-  };
-
-  const limit = (fn, ...args) =>
-    new Promise((resolve) => {
-      enqueue(fn, resolve, args);
+  const enqueue = (job, targetQueue) =>
+    new Promise((resolve, reject) => {
+      job.resolve = resolve;
+      job.reject = reject;
+      targetQueue.push(job);
+      drain();
     });
+
+  const limit = (fn, ...args) => enqueue({ fn, args, background: false }, queue);
+  limit.background = (fn, ...args) => {
+    const job = { fn, args, background: true };
+    const promise = enqueue(job, backgroundQueue);
+    return {
+      promise,
+      promote() {
+        const index = backgroundQueue.indexOf(job);
+        if (index === -1) return;
+        backgroundQueue.splice(index, 1);
+        job.background = false;
+        queue.push(job);
+        drain();
+      },
+    };
+  };
 
   Object.defineProperty(limit, "concurrency", {
     get: () => concurrency,

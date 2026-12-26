@@ -1,3 +1,4 @@
+const { resolveUnderRoot } = require("./archive-path");
 /**
  * ブラウザ向け作品プレビュー（縦スクロール閲覧）用のディレクトリ一覧ロジック。
  *
@@ -20,6 +21,7 @@
 const fs = require("fs");
 const path = require("path");
 const pLimit = require("./p-limit-compat");
+const { naturalSortKey, naturalSortNames } = require("./natural-sort");
 
 const { IMAGE_EXT_SET } = require("./image-exts");
 /** WebDAV GET 変換対象と同一（`.core/image-exts.js`） */
@@ -62,39 +64,15 @@ function applyImageCap(sortedImages, cap) {
 const BROWSE_CACHE_TTL_MS = 10_000;
 const BROWSE_CACHE_MAX = 64;
 
+const RESERVED_HTTP_PREFIXES = new Set(["review", "setting", "icons"]);
+
 /**
  * browse 短命キャッシュ。
  * キー順 = 挿入順（Map）で、上限超過時は最古から破棄する簡易 LRU。
  * @type {Map<string, { expires: number, data: object }>}
  */
 const browseCache = new Map();
-
-/**
- * 自然順比較用キー（0001.jpg < 0002.jpg < 00010.jpg、全角数字も考慮）。
- * @param {string} name
- * @returns {string}
- */
-function naturalSortKey(name) {
-  return String(name)
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/(\d+)/g, (m) => m.padStart(12, "0"));
-}
-
-/**
- * ファイル名を自然順でソートする（破壊的でない）。
- * @param {string[]} names
- * @returns {string[]}
- */
-function naturalSortNames(names) {
-  return [...names].sort((a, b) => {
-    const ka = naturalSortKey(a);
-    const kb = naturalSortKey(b);
-    if (ka < kb) return -1;
-    if (ka > kb) return 1;
-    return a.localeCompare(b, "ja");
-  });
-}
+let browseGeneration = 0;
 
 /**
  * 作品フォルダ検索用の正規化。検索対象と同じ NFKC / 小文字化を適用する。
@@ -138,7 +116,12 @@ function toUrlPath(relPath) {
     .replace(/\\/g, "/")
     .split("/")
     .filter(Boolean)
-    .map((p) => encodeURIComponent(p));
+    .map(encodeURIComponent);
+  const first = parts[0];
+  if (RESERVED_HTTP_PREFIXES.has(first)) {
+    // UI ルートは未デコードのパスを判定し、画像 GET はデコード後にパスを解決する。
+    parts[0] = `%${first.charCodeAt(0).toString(16)}${first.slice(1)}`;
+  }
   return "/" + parts.join("/");
 }
 
@@ -251,34 +234,6 @@ async function coverInfoForChild(parentAbs, currentRel, name, mtimeMs) {
 }
 
 /**
- * ROOT 配下の相対パスを安全な絶対パスに解決する。
- * 失敗時は null（パストラバーサルや不正パス）。
- * @param {string} rootPath
- * @param {string} relPath
- * @returns {string|null}
- */
-function resolveUnderRoot(rootPath, relPath) {
-  const rootResolved = path.resolve(rootPath);
-  const cleaned = String(relPath || "")
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "");
-  const candidate = path.resolve(rootResolved, cleaned);
-  if (process.platform === "win32") {
-    const lc = candidate.toLowerCase();
-    const rr = rootResolved.toLowerCase();
-    if (!(lc === rr || lc.startsWith(rr + path.sep))) return null;
-  } else if (
-    !(
-      candidate === rootResolved ||
-      candidate.startsWith(rootResolved + path.sep)
-    )
-  ) {
-    return null;
-  }
-  return candidate;
-}
-
-/**
  * ROOT からの相対 POSIX 風パスを返す。
  * @param {string} rootPath
  * @param {string} absPath
@@ -357,8 +312,9 @@ function setBrowseCache(key, data) {
   }
 }
 
-/** テスト用: browse 短命キャッシュを空にする */
+/** 更新前に始まった問い合わせが古い一覧を再登録するのも防ぐ。 */
 function clearBrowseCache() {
+  browseGeneration++;
   browseCache.clear();
 }
 
@@ -381,7 +337,7 @@ async function browseDirectoryUncached({
   query = "",
   sort = "name-asc",
 }) {
-  const abs = resolveUnderRoot(rootPath, relPath);
+  const abs = resolveUnderRoot(rootPath, String(relPath || "").replace(/\\/g, "/"));
   if (!abs) {
     const err = new Error("Access denied");
     err.code = "ACCESS_DENIED";
@@ -552,6 +508,7 @@ async function browseDirectory({
   const cached = getBrowseCache(key);
   if (cached) return cached;
 
+  const generation = browseGeneration;
   const data = await browseDirectoryUncached({
     rootPath,
     relPath,
@@ -560,7 +517,7 @@ async function browseDirectory({
     query,
     sort,
   });
-  setBrowseCache(key, data);
+  if (generation === browseGeneration) setBrowseCache(key, data);
   return data;
 }
 

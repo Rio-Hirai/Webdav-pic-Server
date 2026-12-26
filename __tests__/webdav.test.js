@@ -35,7 +35,8 @@ jest.mock("../.core/config", () => ({
 jest.mock("../.core/image", () => ({
   convertAndRespond: jest.fn(),
   convertAndRespondWithLimit: jest.fn(),
-  buildConversionCacheKeyFromSettings: jest.fn(() => "test-cache-key"),
+  buildConversionCacheKey: jest.fn(() => "test-cache-key"),
+  readConversionSettings: jest.fn(() => ({})),
   runWithConversionLimit: jest.fn((fn) => fn()),
 }));
 

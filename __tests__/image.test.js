@@ -89,6 +89,80 @@ describe("Image Conversion (画像変換)", () => {
     expect(mockRes.writableEnded).toBe(true);
   });
 
+  test("受付時の変換設定を使い、処理開始時の動的設定を読み直さないこと", async () => {
+    const conversionSettings = {
+      imageMode: 1,
+      webpEffort: 2,
+      webpPreset: "photo",
+      webpReductionEffort: 3,
+      limitInputPixels: 10000,
+    };
+    const promise = image.convertAndRespond({
+      fullPath: "/test/snapshot.jpg",
+      quality: 80,
+      Photo_Size: 500,
+      res: mockRes,
+      conversionSettings,
+    });
+    mockSharpInstance.end(Buffer.from("converted-webp"));
+    await promise;
+
+    expect(sharp).toHaveBeenCalledWith("/test/snapshot.jpg", { limitInputPixels: 10000 });
+    expect(mockSharpInstance.rotate).not.toHaveBeenCalled();
+    expect(mockSharpInstance.metadata).not.toHaveBeenCalled();
+    expect(mockSharpInstance.resize).toHaveBeenCalledWith({ width: 500, withoutEnlargement: true });
+    expect(mockSharpInstance.webp).toHaveBeenCalledWith({
+      quality: 80, effort: 2, preset: "photo", nearLossless: false, smartSubsample: false, smartDeblock: false,
+    });
+  });
+
+  test.each([
+    { imageMode: 2, effort: 1, smartDeblock: false },
+    { imageMode: 3, effort: 6, smartDeblock: true },
+  ])("モード $imageMode は回転後の短辺を選び、品質を維持して設定した方法で圧縮する", async ({
+    imageMode, effort, smartDeblock,
+  }) => {
+    mockSharpInstance.metadata.mockResolvedValue({
+      width: 1000, height: 800, orientation: 6, autoOrient: { width: 800, height: 1000 },
+    });
+    const promise = image.convertAndRespond({
+      fullPath: "/test/rotated.jpg",
+      quality: 80,
+      Photo_Size: 500,
+      res: mockRes,
+      conversionSettings: { imageMode, webpEffort: 1, webpPreset: "photo", limitInputPixels: 10_000 },
+    });
+    mockSharpInstance.end(Buffer.from("converted-webp"));
+    await promise;
+
+    expect(mockSharpInstance.rotate).toHaveBeenCalledTimes(1);
+    expect(mockSharpInstance.resize).toHaveBeenCalledWith({ width: 500, withoutEnlargement: true });
+    expect(mockSharpInstance.webp).toHaveBeenCalledWith({
+      quality: 80, effort, preset: "photo", nearLossless: false, smartSubsample: true, smartDeblock,
+    });
+  });
+
+  test("高圧縮モードの設定が実際の WebP エンコードに反映されること", async () => {
+    const realSharp = jest.requireActual("sharp");
+    const width = 256;
+    const height = 192;
+    const rows = Buffer.alloc(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        rows[y * width + x] = (x + y + 40 * ((x ^ y) & 7)) % 256;
+      }
+    }
+    const compress = async (imageMode) => {
+      const transformer = realSharp(rows, { raw: { width, height, channels: 1 } });
+      await image.configureSharpTransformer(transformer, null, 70, {
+        imageMode, webpEffort: 1, webpPreset: "default",
+      });
+      return transformer.toBuffer();
+    };
+    const [balanced, high] = await Promise.all([compress(2), compress(3)]);
+    expect(high.equals(balanced)).toBe(false);
+  });
+
   test("sharpエラー時にImageMagickへフォールバックすること", async () => {
     // ImageMagick用のspawnモック
     const mockStdout = new PassThrough();
@@ -113,8 +187,9 @@ describe("Image Conversion (画像変換)", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(spawn).toHaveBeenCalledWith("magick", [
       "/test/bad_image.jpg", "-quality", "80", "webp:-",
-    ]);
+    ], { signal: expect.any(AbortSignal) });
     mockStdout.end(Buffer.from("fallback-webp"));
+    mockChildProcess.emit("close", 0, null);
     await promise;
     expect(mockRes.writableEnded).toBe(true);
   });
@@ -130,7 +205,7 @@ describe("Image Conversion (画像変換)", () => {
       quality: 10,
       mtimeMs: 1000,
       size: 2048,
-      imageMode: 3,
+      imageMode: 2,
       webpEffort: 6,
       webpPreset: "default",
       webpReductionEffort: 6,
@@ -145,6 +220,11 @@ describe("Image Conversion (画像変換)", () => {
 
     const d = image.buildConversionCacheKey({ ...base, imageMode: 1 });
     expect(d).not.toBe(a);
+
+    const high = image.buildConversionCacheKey({ ...base, imageMode: 3 });
+    expect(high).not.toBe(a);
+    expect(image.buildConversionCacheKey({ ...base, imageMode: 3, webpEffort: 1 })).toBe(high);
+    expect(image.buildConversionCacheKey({ ...base, webpReductionEffort: 0 })).toBe(a);
   });
 
   test("getSharpTimeoutMs は effort に比例し 5 秒より長いこと", () => {
@@ -176,6 +256,77 @@ describe("Image Conversion (画像変換)", () => {
 
   test("runWithConversionLimit は渡した関数の戻り値を返すこと", async () => {
     await expect(image.runWithConversionLimit(async () => 7)).resolves.toBe(7);
+  });
+
+  test("HTTP は待機中の同じ事前変換を通常順へ繰り上げて結果を共有すること", async () => {
+    const { promise: blocked, resolve: release } = Promise.withResolvers();
+    const active = image.runWithConversionLimit(() => blocked);
+    const starts = [];
+    const unrelated = image.runWithConversionLimit(() => { starts.push("unrelated"); }, "unrelated");
+    const preload = image.runWithConversionLimit(() => { starts.push("requested"); }, "requested");
+    const earlier = image.runWithConversionLimit(() => { starts.push("earlier"); });
+    const serveCached = jest.fn(() => {
+      if (!starts.includes("requested")) return false;
+      mockRes.end();
+      return true;
+    });
+    const requested = image.convertAndRespondWithLimit({
+      conversionCacheKey: "requested", res: mockRes, serveCached,
+    });
+    const later = image.runWithConversionLimit(() => { starts.push("later"); });
+    release();
+    await Promise.all([active, unrelated, preload, earlier, requested, later]);
+
+    expect(starts).toEqual(["earlier", "requested", "later", "unrelated"]);
+    expect(serveCached).toHaveBeenCalledTimes(1);
+    expect(mockRes.writableEnded).toBe(true);
+    expect(sharp).not.toHaveBeenCalled();
+  });
+
+  test("繰り上げた事前変換が失敗しても HTTP で変換し直せること", async () => {
+    const { promise: blocked, resolve: release } = Promise.withResolvers();
+    const active = image.runWithConversionLimit(() => blocked);
+    const preload = image.runWithConversionLimit(() => {
+      throw new Error("preload failed");
+    }, "failed-preload");
+    const preloadFailed = expect(preload).rejects.toThrow("preload failed");
+    const requested = image.convertAndRespondWithLimit({
+      fullPath: "/test/retry.jpg",
+      quality: 80,
+      conversionCacheKey: "failed-preload",
+      res: mockRes,
+      serveCached: () => false,
+    });
+
+    release();
+    mockSharpInstance.end(Buffer.from("converted-webp"));
+    await Promise.all([active, preloadFailed, requested]);
+
+    expect(sharp).toHaveBeenCalledTimes(1);
+    expect(mockRes.writableEnded).toBe(true);
+  });
+
+  test("変換枠を2つ使える場合に事前変換だけで両方を占有しないこと", async () => {
+    const { getMaxConcurrency } = require("../.core/config");
+    getMaxConcurrency.mockReturnValue(2);
+    image.reinitializeConcurrency();
+    const { promise: blocked, resolve: release } = Promise.withResolvers();
+    const starts = [];
+    const first = image.runWithConversionLimit(() => {
+      starts.push("preload1");
+      return blocked;
+    }, "preload1");
+    const second = image.runWithConversionLimit(() => { starts.push("preload2"); }, "preload2");
+    const requested = image.runWithConversionLimit(() => { starts.push("requested"); });
+    try {
+      expect(starts).toEqual(["preload1", "requested"]);
+    } finally {
+      release();
+      await Promise.allSettled([first, second, requested]);
+      getMaxConcurrency.mockReturnValue(1);
+      image.reinitializeConcurrency();
+    }
+    expect(starts).toEqual(["preload1", "requested", "preload2"]);
   });
 
   test("reinitializeConcurrency は旧処理が残っている間に別の枠を作らないこと", async () => {

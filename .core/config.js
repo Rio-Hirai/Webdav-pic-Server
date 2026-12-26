@@ -1,6 +1,7 @@
 // === 設定管理モジュール ===
 const fs = require("fs");
 const path = require("path");
+const { isIPv4 } = require("node:net");
 
 /**
  * タイムスタンプ生成関数
@@ -43,7 +44,7 @@ const logger = {
 
 // 初回の loadConfig と設定再読込の両方を、コマンド実行時に反映する。
 function getMagickCommand() {
-  return getDynamicConfig("MAGICK_PATH", "magick");
+  return getDynamicConfig("MAGICK_PATH");
 }
 
 // 設定ファイル監視と動的設定更新機能
@@ -52,263 +53,185 @@ const CONFIG_WATCH_INTERVAL = 10000; // 10秒間隔で設定ファイルを監�
 
 // 前回の設定値を保存するオブジェクト
 let lastConfigValues = {};
+const SHARP_CONFIG_KEYS = new Set(["MAX_CONCURRENCY", "SHARP_MEMORY_LIMIT", "SHARP_PIXEL_LIMIT"]);
 
-/**
- * 設定値の検証関数
- * 各パラメータの入力規則をチェックし、不正な値の場合は既存値またはデフォルト値で代用
- */
-function validateConfigValue(key, value, defaultValue) {
-  // 数値型の設定検証
-  if (
-    key.includes("SIZE") ||
-    key.includes("LIST") ||
-    key.includes("MS") ||
-    key.includes("QUALITY") ||
-    key.includes("CONCURRENCY") ||
-    key.includes("MEMORY") ||
-    key.includes("PIXEL") ||
-    key.includes("REQUESTS") ||
-    key.includes("WINDOW") ||
-    key.includes("QUEUE") ||
-    key.includes("TIMEOUT") ||
-    key.includes("ACTIVE") ||
-    key.includes("FILES")
-  ) {
-    const numValue = parseInt(value);
+const integer = (min, max = Number.MAX_SAFE_INTEGER, scale = 1) => ({
+  type: "integer", min, max, scale,
+});
+const boolean = { type: "boolean" };
+const text = { type: "string" };
+const nonblank = { type: "string", pattern: ".*\\S.*" };
 
-    // 基本的な数値チェック
-    if (isNaN(numValue) || numValue < 0) {
-      logger.warn(
-        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (数値が無効)`
-      );
-      return defaultValue;
-    }
+// 保存・実行時取得・画面の入力制約に共通で使う定義。単位は config.json に合わせる。
+const EDITABLE_CONFIG = {
+  COMPRESSION_ENABLED: { ...boolean, default: true },
+  COMPRESSION_THRESHOLD: { type: "number", min: 0, max: 1, default: 0.3 },
+  PORT: { ...integer(0, 65535), default: 1901 },
+  ROOT_PATH: { ...nonblank, default: "Z:/書籍" },
+  MAX_LIST: { ...integer(10, 10000), default: 1280 },
+  IMAGE_CONVERSION_ENABLED: { ...boolean, default: true },
+  PHOTO_SIZE: { ...integer(100, 8192), default: 1024 },
+  DEFAULT_QUALITY: { ...integer(10, 100), default: 70 },
+  IMAGE_MODE: { ...integer(1, 3), default: 2 },
+  CACHE_TTL_MS: { ...integer(60000, 86400000, 1000), default: 5 * 60 * 1000 },
+  CACHE_MIN_SIZE: { ...integer(1024, 104857600, 1024), default: 1024 * 1024 },
+  MAX_CONCURRENCY: { ...integer(1, 32), default: 16 },
+  SHARP_MEMORY_LIMIT: { ...integer(16, 8192), default: 256 },
+  SHARP_PIXEL_LIMIT: { ...integer(1000000, 1000000000), default: 50000000 },
+  WEBP_EFFORT: { ...integer(0, 6), default: 1 },
+  WEBP_EFFORT_FAST: { ...integer(0, 6), default: 0 },
+  WEBP_PRESET: {
+    type: "string", values: ["default", "picture", "photo", "drawing", "icon", "text"],
+    default: "default",
+  },
+  WEBP_DETAILED_ENABLED: { ...boolean, default: true },
+  RATE_LIMIT_ENABLED: { ...boolean, default: true },
+  RATE_LIMIT_REQUESTS: { ...integer(1, 1000), default: 50 },
+  RATE_LIMIT_WINDOW_MS: { ...integer(1000, 300000, 1000), default: 60000 },
+  EMERGENCY_DISABLE_RATE_LIMIT: { ...boolean, default: false },
+  RESTART_ENABLED: { ...boolean, default: false },
+  RESTART_TIME: {
+    ...text, pattern: "([01]?[0-9]|2[0-3]):[0-5][0-9]", pad: 5, default: "12:10",
+  },
+  PRELOAD_ENABLED: { ...boolean, default: true },
+  PRELOAD_MAX_FILES: { ...integer(1), default: 8 },
+  PRELOAD_CONCURRENCY: { ...integer(1), default: 5 },
+  MEMORY_CACHE_MAX_SIZE_MB: { ...integer(1), default: 512 },
+};
 
-    // 具体的な範囲チェック
-    switch (key) {
-      case "DEFAULT_QUALITY":
-        if (numValue < 10 || numValue > 100) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (品質は10-100の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "PHOTO_SIZE":
-        if (numValue < 100 || numValue > 8192) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (サイズは100-8192の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "MAX_CONCURRENCY":
-        if (numValue < 1 || numValue > 32) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (並列数は1-32の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "SHARP_MEMORY_LIMIT":
-        // 上限は設定 UI スライダー・sysinfo 推奨値と同じ 8192MB。
-        // 以前は 4096 だったため UI で 8192 を選ぶと getter デフォルト（256）へ落ちていた。
-        if (numValue < 16 || numValue > 8192) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (メモリ制限は16-8192MBの範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "SHARP_PIXEL_LIMIT":
-        if (numValue < 1000000 || numValue > 1000000000) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (ピクセル制限は1M-1000Mの範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "CACHE_TTL_MS":
-        if (numValue < 60000 || numValue > 86400000) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (キャッシュTTLは1分-24時間の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "CACHE_MIN_SIZE":
-        if (numValue < 1024 || numValue > 104857600) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (最小サイズは1KB-100MBの範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "RATE_LIMIT_REQUESTS":
-        if (numValue < 1 || numValue > 1000) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (リクエスト制限は1-1000の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "RATE_LIMIT_WINDOW_MS":
-        if (numValue < 1000 || numValue > 300000) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (時間窓は1秒-5分の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "RATE_LIMIT_QUEUE_SIZE":
-        if (numValue < 10 || numValue > 1000) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (キューサイズは10-1000の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "STACK_MAX_SIZE":
-        if (numValue < 50 || numValue > 500) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (スタックサイズは50-500の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "STACK_PROCESSING_DELAY_MS":
-        if (numValue < 1 || numValue > 100) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (処理遅延は1-100msの範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-      case "MAX_LIST":
-        if (numValue < 10 || numValue > 10000) {
-          logger.warn(
-            `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (リスト制限は10-10000の範囲)`
-          );
-          return defaultValue;
-        }
-        break;
-    }
+function parseSettingsLanSubnet(value) {
+  const [address, prefix, ...rest] = value.split("/");
+  if (rest.length || !isIPv4(address) || !/^(?:[1-9]|[12][0-9]|3[0-2])$/.test(prefix)) return null;
 
-    return numValue;
-  }
-
-  // 真偽値型の設定検証
-  if (key.includes("ENABLED")) {
-    const lowerValue = String(value).toLowerCase();
-    if (lowerValue !== "true" && lowerValue !== "false") {
-      logger.warn(
-        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (真偽値はtrue/false)`
-      );
-      return defaultValue;
-    }
-    return lowerValue === "true";
-  }
-
-  // 浮動小数点型の設定検証
-  if (key.includes("THRESHOLD")) {
-    const floatValue = parseFloat(value);
-    if (isNaN(floatValue) || floatValue < 0 || floatValue > 1) {
-      logger.warn(
-        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (閾値は0.0-1.0の範囲)`
-      );
-      return defaultValue;
-    }
-    return floatValue;
-  }
-
-  // 時刻形式の設定検証
-  if (key === "RESTART_TIME") {
-    const timePattern = /^([01]?[0-9]|2[0-3]):([0-5][0-9])$/;
-    if (!timePattern.test(value)) {
-      logger.warn(
-        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (時刻形式はHH:MM)`
-      );
-      return defaultValue;
-    }
-    return value;
-  }
-
-  // パス形式の設定検証
-  if (key === "MAGICK_PATH") {
-    if (typeof value !== "string" || value.trim() === "") {
-      logger.warn(
-        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (パスが無効)`
-      );
-      return defaultValue;
-    }
-    return value.trim();
-  }
-
-  // その他数値型の設定検証
-  if (
-    key === "IMAGE_MODE" ||
-    key === "WEBP_EFFORT" ||
-    key === "WEBP_EFFORT_FAST" ||
-    key === "WEBP_REDUCTION_EFFORT"
-  ) {
-    const numValue = parseInt(value);
-    if (isNaN(numValue) || numValue < 0) {
-      logger.warn(
-        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (数値が無効)`
-      );
-      return defaultValue;
-    }
-    // EFFORT は上の SIZE / MEMORY 等の分岐に入らないため、ここで上限を検証する。
-    if ((key === "WEBP_EFFORT" || key === "WEBP_EFFORT_FAST") && numValue > 6) {
-      logger.warn(
-        `[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用 (Sharp の effort は 0-6 の範囲)`
-      );
-      return defaultValue;
-    }
-    return numValue;
-  }
-
-  return value;
+  const [first, second] = address.split(".").map(Number);
+  const prefixLength = Number(prefix);
+  const isPrivate = (first === 10 && prefixLength >= 8) ||
+    (first === 172 && second >= 16 && second <= 31 && prefixLength >= 12) ||
+    (first === 192 && second === 168 && prefixLength >= 16);
+  return isPrivate ? { address, prefixLength } : null;
 }
 
-/**
- * /setting/save で範囲外の値が来たときの最終フォールバック。
- * validateConfigValue の defaultValue に不正値を渡すと、そのままファイルへ残る。
- * getter のデフォルトと揃える（未掲載キーは incoming を default に使う）。
- */
-const CONFIG_SAVE_FALLBACKS = {
-  COMPRESSION_ENABLED: true,
-  COMPRESSION_THRESHOLD: 0.3,
-  PORT: 1901,
-  ROOT_PATH: "Z:/書籍",
-  MAX_LIST: 1280,
-  IMAGE_CONVERSION_ENABLED: true,
-  PHOTO_SIZE: 1024,
-  DEFAULT_QUALITY: 70,
-  IMAGE_MODE: 2,
-  CACHE_TTL_MS: 5 * 60 * 1000,
-  CACHE_MIN_SIZE: 1 * 1024 * 1024,
-  MAX_CONCURRENCY: 16,
-  SHARP_MEMORY_LIMIT: 256,
-  SHARP_PIXEL_LIMIT: 50000000,
-  WEBP_EFFORT: 1,
-  WEBP_EFFORT_FAST: 0,
-  WEBP_PRESET: "default",
-  WEBP_REDUCTION_EFFORT: 0,
-  WEBP_DETAILED_ENABLED: true,
-  RATE_LIMIT_ENABLED: true,
-  RATE_LIMIT_REQUESTS: 50,
-  RATE_LIMIT_WINDOW_MS: 60000,
-  RATE_LIMIT_QUEUE_SIZE: 100,
-  EMERGENCY_DISABLE_RATE_LIMIT: false,
-  STACK_MAX_SIZE: 250,
-  STACK_PROCESSING_DELAY_MS: 3,
-  MAGICK_PATH: "magick",
-  PRELOAD_ENABLED: true,
-  PRELOAD_MAX_FILES: 50,
-  PRELOAD_CONCURRENCY: 5,
-  MEMORY_CACHE_MAX_SIZE_MB: 512,
+const FILE_ONLY_CONFIG = {
+  MAGICK_PATH: { ...nonblank, trim: true, default: "magick" },
+  WEBP_REDUCTION_EFFORT: { ...integer(0, 6), default: 0 }, // ImageMagick との互換用
+  RATE_LIMIT_QUEUE_SIZE: { ...integer(10, 1000), default: 100 },
+  STACK_MAX_SIZE: { ...integer(50, 500), default: 250 },
+  STACK_PROCESSING_DELAY_MS: { ...integer(1, 100), default: 3 },
+  SSL_CERT_PATH: { ...text, trim: true, default: "" },
+  SSL_KEY_PATH: { ...text, trim: true, default: "" },
+  WEBDAV_WRITE_ENABLED: { ...boolean, default: false },
+  SETTINGS_LAN_SUBNET: {
+    ...text, trim: true, default: "", validate: (value) => value === "" || parseSettingsLanSubnet(value) !== null,
+  },
+  MAX_ACTIVE_REQUESTS: integer(0),
+  REQUEST_TIMEOUT_MS: integer(0),
+  DROP_REQUESTS_WHEN_OVERLOADED: boolean,
+  AGGRESSIVE_DROP_ENABLED: boolean,
+  AGGRESSIVE_DROP_THRESHOLD: { type: "number", min: 0, max: 1 },
+  AGGRESSIVE_DROP_WINDOW_MS: integer(0),
+  EMERGENCY_RESET_ENABLED: boolean,
+  EMERGENCY_RESET_THRESHOLD: { type: "number", min: 0, max: 1 },
+  EMERGENCY_RESET_WINDOW_MS: integer(0),
 };
+
+const CONFIG_RULES = { ...EDITABLE_CONFIG, ...FILE_ONLY_CONFIG };
+
+function normalizeConfigValue(rule, value) {
+  if (value === undefined) return undefined;
+  if (rule.type === "integer" || rule.type === "number") {
+    if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) {
+      return undefined;
+    }
+    const number = Number(value);
+    if (number < rule.min || number > rule.max) return undefined;
+    if (rule.type === "integer" && !Number.isSafeInteger(number)) return undefined;
+    return Number.isFinite(number) ? number : undefined;
+  }
+  if (rule.type === "boolean") {
+    if (typeof value === "boolean") return value;
+    if (typeof value !== "string") return undefined;
+    if (value.toLowerCase() === "true") return true;
+    if (value.toLowerCase() === "false") return false;
+    return undefined;
+  }
+
+  if (typeof value !== "string") return undefined;
+  const normalized = rule.trim ? value.trim() : value;
+  if (rule.values && !rule.values.includes(normalized)) return undefined;
+  if (rule.pattern && !new RegExp("^(?:" + rule.pattern + ")$").test(normalized)) {
+    return undefined;
+  }
+  if (rule.validate && !rule.validate(normalized)) return undefined;
+  return rule.pad ? normalized.padStart(rule.pad, "0") : normalized;
+}
+
+function validateConfigValue(key, value, defaultValue) {
+  if (!Object.hasOwn(CONFIG_RULES, key)) return value;
+  const normalized = normalizeConfigValue(CONFIG_RULES[key], value);
+  if (normalized !== undefined) return normalized;
+  logger.warn(`[設定値無効] ${key}: "${value}" → デフォルト値 ${defaultValue} を使用`);
+  return defaultValue;
+}
+
+const STARTUP_ENV = Object.fromEntries(
+  Object.keys(CONFIG_RULES).map((key) => [key, process.env[key]])
+);
+const RESTART_CONFIG_KEYS = [
+  "PORT", "ROOT_PATH", "SSL_CERT_PATH", "SSL_KEY_PATH", "WEBDAV_WRITE_ENABLED",
+  "RESTART_ENABLED", "RESTART_TIME", "SETTINGS_LAN_SUBNET",
+];
+
+function valueWithDefault(key, value) {
+  const rule = CONFIG_RULES[key];
+  return normalizeConfigValue(rule, value) ?? rule.default;
+}
+
+function getRestartConfig(values = process.env) {
+  return Object.fromEntries(
+    RESTART_CONFIG_KEYS.map((key) => [key, valueWithDefault(key, values[key])])
+  );
+}
+
+function getSettingsState(fileConfig, restartConfig) {
+  // 現在の process.env は直前に読み込んだファイルで上書き済みの可能性がある。
+  // 省略されたキーは、次回の実行時読込と同じくプロセス起動時の環境値へ戻す。
+  const nextValue = (key) => valueWithDefault(key, Object.hasOwn(fileConfig, key)
+    ? String(fileConfig[key])
+    : STARTUP_ENV[key]);
+  const config = Object.fromEntries(
+    Object.keys(EDITABLE_CONFIG).map((key) => [key, nextValue(key)])
+  );
+  const restartRequired = RESTART_CONFIG_KEYS.filter((key) => {
+    const active = restartConfig[key];
+    const saved = nextValue(key);
+    if (active === saved) return false;
+    if (key === "ROOT_PATH") return path.relative(active, saved) !== "";
+    return true;
+  });
+  return { config, rules: EDITABLE_CONFIG, restartRequired };
+}
+
+function parseConfigObject(content) {
+  const config = JSON.parse(content);
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new SyntaxError("config.json must contain a JSON object");
+  }
+  return config;
+}
+
+function selectFileConfig(config) {
+  return Object.fromEntries(
+    Object.entries(config).filter(([key]) => Object.hasOwn(CONFIG_RULES, key))
+  );
+}
+
+function isEditableConfigPatch(config) {
+  return config !== null && typeof config === "object" && !Array.isArray(config) &&
+    Object.entries(config).every(([key, value]) =>
+      Object.hasOwn(EDITABLE_CONFIG, key) &&
+      ["string", "number", "boolean"].includes(typeof value)
+    );
+}
 
 function configValuesEquivalent(a, b) {
   if (a === b) return true;
@@ -329,7 +252,7 @@ function configValuesEquivalent(a, b) {
 
 /**
  * UI / API から来た設定を validateConfigValue で正規化する。
- * 不正値は previous（既存 config.json）を優先し、それも不正なら CONFIG_SAVE_FALLBACKS。
+ * 不正値は previous（既存 config.json）を優先し、それも不正なら設定定義の既定値へ戻す。
  * HTTP 200 と本文 "OK" は変えない（呼び出し側の契約）。
  * @param {object} incoming
  * @param {object} [previous]
@@ -337,15 +260,11 @@ function configValuesEquivalent(a, b) {
  */
 function sanitizeConfigForSave(incoming, previous) {
   const prev = previous && typeof previous === "object" ? previous : {};
-  const sanitized = {};
+  const sanitized = { ...prev };
 
   for (const [key, rawValue] of Object.entries(incoming || {})) {
-    const hardcoded = Object.prototype.hasOwnProperty.call(
-      CONFIG_SAVE_FALLBACKS,
-      key
-    )
-      ? CONFIG_SAVE_FALLBACKS[key]
-      : rawValue;
+    if (!Object.hasOwn(EDITABLE_CONFIG, key)) continue;
+    const hardcoded = EDITABLE_CONFIG[key].default;
 
     let previousCandidate = hardcoded;
     if (Object.prototype.hasOwnProperty.call(prev, key)) {
@@ -369,7 +288,7 @@ function sanitizeConfigForSave(incoming, previous) {
  * 動的設定読み込み関数
  * config.jsonから設定を読み込み、環境変数を動的に更新
  */
-function getDynamicConfig(key, defaultValue) {
+function getDynamicConfig(key, defaultValue = CONFIG_RULES[key]?.default) {
   const value = process.env[key];
   if (value === undefined) return defaultValue;
 
@@ -387,22 +306,33 @@ function getDynamicConfig(key, defaultValue) {
   return validatedValue;
 }
 
+// 未作成の設定ファイルは環境変数で起動する構成として扱う。
+function readFileConfig() {
+  try {
+    return selectFileConfig(parseConfigObject(fs.readFileSync(CONFIG_FILE, "utf8")));
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw new Error("[設定読み込みエラー] config.json", { cause: error });
+  }
+}
+
+function readRestartSettings() {
+  const values = { ...STARTUP_ENV, ...readFileConfig() };
+  if (values.PORT !== undefined && normalizeConfigValue(EDITABLE_CONFIG.PORT, values.PORT) === undefined) {
+    throw new Error("設定ポートが無効です。");
+  }
+  return getRestartConfig(values);
+}
+
 /**
  * 設定ファイル読み込み関数
  * config.jsonから設定を読み込み、環境変数を動的に更新（差分のみログ出力）
  */
-function loadConfig() {
+function loadConfig({ failOnError = false } = {}) {
   try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const configContent = fs.readFileSync(CONFIG_FILE, "utf8");
-
-      let currentConfigValues;
-      try {
-        currentConfigValues = JSON.parse(configContent);
-      } catch (e) {
-        logger.warn(`[設定読み込みエラー] JSONパース失敗: ${e.message}`);
-        return { sharpConfigChanged: false };
-      }
+    const saved = readFileConfig();
+    if (saved !== undefined || Object.keys(lastConfigValues).length > 0) {
+      const currentConfigValues = saved ?? {};
 
       let updatedCount = 0;
       let sharpConfigChanged = false;
@@ -558,11 +488,7 @@ function loadConfig() {
           updatedCount++;
 
           // Sharp関連の設定変更検出
-          if (
-            key === "MAX_CONCURRENCY" ||
-            key === "SHARP_MEMORY_LIMIT" ||
-            key === "SHARP_PIXEL_LIMIT"
-          ) {
+          if (SHARP_CONFIG_KEYS.has(key)) {
             sharpConfigChanged = true;
           }
         }
@@ -571,8 +497,12 @@ function loadConfig() {
       // 削除された設定を検出
       for (const [key, value] of Object.entries(lastConfigValues)) {
         if (currentConfigValues[key] === undefined) {
+          const startupValue = STARTUP_ENV[key];
+          if (startupValue === undefined) delete process.env[key];
+          else process.env[key] = startupValue;
           logger.info(`[設定削除] ${key}=${value}`);
           updatedCount++;
+          if (SHARP_CONFIG_KEYS.has(key)) sharpConfigChanged = true;
         }
       }
 
@@ -588,13 +518,9 @@ function loadConfig() {
       }
 
       return { sharpConfigChanged };
-    } else {
-      // ファイルが見つからない場合のみ警告（初回以外は抑制）
-      if (Object.keys(lastConfigValues).length > 0) {
-        logger.warn(`[設定監視] 設定ファイルが見つかりません: ${CONFIG_FILE}`);
-      }
     }
   } catch (error) {
+    if (failOnError) throw error;
     logger.warn(`[設定読み込みエラー] ${error.message}`);
   }
 
@@ -613,36 +539,32 @@ function stopConfigMonitoring() {
 
 // 圧縮機能の有効/無効制御（動的設定対応）
 function getCompressionEnabled() {
-  return process.env.COMPRESSION_ENABLED !== "false"; // 環境変数が"false"でない場合有効
+  return getDynamicConfig("COMPRESSION_ENABLED");
 }
 
 function getCompressionThreshold() {
-  return parseFloat(process.env.COMPRESSION_THRESHOLD) || 0.3; // 環境変数が存在しない場合は0.3
+  return getDynamicConfig("COMPRESSION_THRESHOLD");
 }
 
 // 画像変換機能の有効/無効制御（動的設定対応）
 function getImageConversionEnabled() {
-  return getDynamicConfig("IMAGE_CONVERSION_ENABLED", true); // 環境変数が存在しない場合はtrue
+  return getDynamicConfig("IMAGE_CONVERSION_ENABLED");
 }
 
 // 動的キャッシュ設定読み込み関数
-const getCacheMinSize = () =>
-  getDynamicConfig("CACHE_MIN_SIZE", 1 * 1024 * 1024); // 1MB - キャッシュ対象の最小ファイルサイズ
-const getCacheTTL = () => getDynamicConfig("CACHE_TTL_MS", 5 * 60 * 1000); // 5分 - キャッシュファイルの有効期間
+const getCacheMinSize = () => getDynamicConfig("CACHE_MIN_SIZE");
+const getCacheTTL = () => getDynamicConfig("CACHE_TTL_MS");
 
 // メモリ管理設定読み込み関数
-const getMaxConcurrency = () => getDynamicConfig("MAX_CONCURRENCY", 16); // 最大並列処理数
-const getSharpMemoryLimit = () => getDynamicConfig("SHARP_MEMORY_LIMIT", 256); // Sharpメモリキャッシュ制限（MB）
-const getSharpPixelLimit = () =>
-  getDynamicConfig("SHARP_PIXEL_LIMIT", 50000000); // Sharpピクセル制限
+const getMaxConcurrency = () => getDynamicConfig("MAX_CONCURRENCY");
+const getSharpMemoryLimit = () => getDynamicConfig("SHARP_MEMORY_LIMIT");
+const getSharpPixelLimit = () => getDynamicConfig("SHARP_PIXEL_LIMIT");
 
 // レート制限設定読み込み関数
-const getRateLimitEnabled = () => getDynamicConfig("RATE_LIMIT_ENABLED", true); // レート制限有効
-const getRateLimitRequests = () => getDynamicConfig("RATE_LIMIT_REQUESTS", 50); // 1分間あたりのリクエスト数
-const getRateLimitWindow = () =>
-  getDynamicConfig("RATE_LIMIT_WINDOW_MS", 60000); // 時間窓（ミリ秒）
-const getRateLimitQueueSize = () =>
-  getDynamicConfig("RATE_LIMIT_QUEUE_SIZE", 100); // キューサイズ制限
+const getRateLimitEnabled = () => getDynamicConfig("RATE_LIMIT_ENABLED");
+const getRateLimitRequests = () => getDynamicConfig("RATE_LIMIT_REQUESTS");
+const getRateLimitWindow = () => getDynamicConfig("RATE_LIMIT_WINDOW_MS");
+const getRateLimitQueueSize = () => getDynamicConfig("RATE_LIMIT_QUEUE_SIZE");
 
 // 過負荷対策設定読み込み関数
 const getMaxActiveRequests = () => getDynamicConfig("MAX_ACTIVE_REQUESTS", 10); // 最大同時リクエスト数
@@ -667,28 +589,28 @@ const getEmergencyResetWindow = () =>
   getDynamicConfig("EMERGENCY_RESET_WINDOW_MS", 3000); // 時間窓（ミリ秒）
 
 // サーバー設定読み込み関数
-const getServerPort = () => getDynamicConfig("PORT", 1901); // サーバーポート
-const getServerRootPath = () => getDynamicConfig("ROOT_PATH", "Z:/書籍"); // サーバールートパス
-const getSSLCertPath = () => getDynamicConfig("SSL_CERT_PATH", ""); // SSL証明書パス
-const getSSLKeyPath = () => getDynamicConfig("SSL_KEY_PATH", ""); // SSL秘密鍵パス
+const getServerPort = () => getDynamicConfig("PORT");
+const getServerRootPath = () => getDynamicConfig("ROOT_PATH");
+const getSSLCertPath = () => getDynamicConfig("SSL_CERT_PATH");
+const getSSLKeyPath = () => getDynamicConfig("SSL_KEY_PATH");
 
-// 画像処理モード設定読み込み関数
-const getImageMode = () => parseInt(getDynamicConfig("IMAGE_MODE", 2)); // 画像処理モード（1=高速処理、2=バランス処理、3=高圧縮処理）
-
-// WebP effort 設定 (0-9)
-const getWebpEffort = () => parseInt(getDynamicConfig("WEBP_EFFORT", 1)); // デフォルト 1 (バランス)
-const getWebpEffortFast = () =>
-  parseInt(getDynamicConfig("WEBP_EFFORT_FAST", 0)); // 高速モードのデフォルト 0
-
-// WebP preset 設定
-const getWebpPreset = () => getDynamicConfig("WEBP_PRESET", "default"); // デフォルト 'default'
-
-// WebP reduction effort 設定
-const getWebpReductionEffort = () =>
-  parseInt(getDynamicConfig("WEBP_REDUCTION_EFFORT", 0)); // デフォルト 0
+// 画像処理モードと WebP 設定
+const getImageMode = () => getDynamicConfig("IMAGE_MODE");
+const getWebpEffort = () => getDynamicConfig("WEBP_EFFORT");
+const getWebpEffortFast = () => getDynamicConfig("WEBP_EFFORT_FAST");
+const getWebpPreset = () => getDynamicConfig("WEBP_PRESET");
+const getWebpReductionEffort = () => getDynamicConfig("WEBP_REDUCTION_EFFORT");
 
 module.exports = {
   logger, // ロガー
+  CONFIG_FILE,
+  parseConfigObject,
+  parseSettingsLanSubnet,
+  selectFileConfig,
+  isEditableConfigPatch,
+  getRestartConfig,
+  readRestartSettings,
+  getSettingsState,
   getMagickCommand,
   get MAGICK_CMD() { return getMagickCommand(); }, // 既存のプロパティ参照との互換性
   getDynamicConfig, // 動的設定読み込み関数
@@ -722,8 +644,8 @@ module.exports = {
   getSSLCertPath, // SSL証明書パス
   getSSLKeyPath, // SSL秘密鍵パス
   getImageMode, // 画像処理モード
-  getWebpEffort, // WebP effort 設定 (0-9)
-  getWebpEffortFast, // WebP effort fast 設定 (0-9)
+  getWebpEffort, // WebP effort 設定 (0-6)
+  getWebpEffortFast, // WebP effort fast 設定 (0-6)
   getWebpPreset, // WebP preset 設定
   getWebpReductionEffort, // WebP reduction effort 設定
 };

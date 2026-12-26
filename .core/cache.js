@@ -146,7 +146,12 @@ function initializeCacheSystem() {
   return activeCacheDir;
 }
 
+function getImageCachePath(directory, key, sourceBytes, minimumBytes) {
+  return directory && sourceBytes >= minimumBytes ? path.join(directory, key + ".webp") : null;
+}
+
 module.exports = {
+  getImageCachePath,
   resetCacheSync,
   cleanupCache,
   initializeCacheDirectory,

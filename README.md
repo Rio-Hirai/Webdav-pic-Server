@@ -33,6 +33,7 @@
 - **モバイル回線での画像閲覧**: VPN（[SoftEther](https://ja.softether.org/) など）を介して外出先から自宅サーバーの画像を閲覧
 - **通信量削減**: 画像を自動的に WebP 形式に変換し、**画質設定により 60 ～ 90％の通信量を削減**（元の JPEG と比較）
 - **リアルタイム変換**: 要求時に Sharp モジュールによって自動変換し、キャッシュ機能により高速な再表示を実現
+- **ページの先読み**: 通常サイズ・品質の画像を取得すると、自然順で続くページを `PRELOAD_MAX_FILES`（既定8枚）まで事前変換します。表示リクエストを優先し、他のサイズや品質の画像取得では先読みを開始しません。
 - **標準的なファイル共有**: Windows エクスプローラー、macOS Finder などの標準クライアントで直接マウント可能
 
 ### 📊 SMB との比較
@@ -61,12 +62,12 @@
 
 ### 🛠️ 技術的な特徴
 
-- **HTTP レスポンスのみ変換**: 画像変換は HTTP レスポンス送信時のみ実行。**元ファイルには一切影響を与えない**（読み取り専用で安全）
+- **原本の保護**: 画像変換は HTTP 応答に適用されます。既定の WebDAV は読み取り専用です。
 - **リアルタイム変換・ストリーミング**: 変換後画像をディスクに保存せず、要求時にリアルタイムで変換してストリーミング送信。**ストレージ容量を節約**
 - **Sharp + ImageMagick ハイブリッド**: Sharp による高速変換を優先し、失敗時や HEIC 画像は ImageMagick に自動フォールバック
 - **改良した並列処理制御**: CommonJS 互換のローカル limiter による並列処理で、複数画像を同時に変換可能（設定値に応じて最大 32 並列）
 - **システム情報自動検出**: CPU 数とメモリ情報から推奨並列数を自動算出
-- **動的設定管理**: サーバー再起動なしで設定を変更可能（`/setting` UI または `config.txt` 直接編集）
+- **動的設定管理**: 管理者向けの `/setting` または `config.json` から、画質などの実行中に反映できる項目を変更できます。
 - **動的並列数変更**: 設定変更時に並列制御を自動再初期化（再起動不要）
 - **強化されたエラーハンドリング**: ストリーミングエラー/未捕捉例外を安全に処理し、切断時は即時解放
 
@@ -82,10 +83,10 @@
 - ⚡ **Node.js 25.0.0 対応**: JSON.stringify や WebAssembly のパフォーマンス改善を活用
 - 🚀 **改良した並列処理**: 画像変換の並列実行を改良し、パフォーマンスを大幅向上
 - 🖥️ **システム情報自動検出**: CPU 数とメモリ情報から並列数の推奨値を自動算出
-- 🛡️ **設定値検証機能**: config.txt の入力規則チェックと自動修正
+- 🛡️ **設定値検証機能**: config.json の入力規則チェックと自動修正
 - 💾 **動的メモリ管理**: 大量画像処理時のメモリ最適化
 - 🏗️ **モジュール分割**: 機能別に分割された保守しやすいアーキテクチャ
-- 📝 **動的設定管理**: サーバー再起動なしで全設定を変更可能
+- 📝 **動的設定管理**: 画質や並列数は実行中に変更でき、再起動が必要な項目は設定画面で確認できます。
 
 ## 主な機能
 
@@ -95,7 +96,7 @@
 - **出力形式**: WebP
 - **変換エンジン**: Sharp（高速） + ImageMagick（フォールバック・HEIC 専用）
 - **自動リサイズ**: 設定に応じて最適なサイズに調整
-- **品質調整**: クエリパラメータ `?q=70` で指定可能（10-100 の範囲）
+- **品質調整**: クエリパラメータ `?q=70` で指定可能（30-90 の範囲）
 - **WebP 詳細設定**: preset、reduction effort、effort 設定による高精度圧縮制御
 
 **実装箇所**:
@@ -106,7 +107,7 @@
 - **並列処理制限**: `.core/image.js` - `convertAndRespondWithLimit`関数で改良した並列数制御と in-flight 管理
 - **動的並列制御**: `.core/image.js` - `reinitializeConcurrency`関数で設定変更時の並列制御再初期化
 - **Sharp 設定**: `main.js` 94-110 行 - パフォーマンス最適化設定（並列度制御、メモリキャッシュ、ファイルキャッシュ）
-- **品質パラメータ処理**: `.core/webdav.js` - クエリパラメータ`q`の取得と検証（10-100 の範囲制限）
+- **品質パラメータ処理**: `.core/webdav.js` - クエリパラメータ`q`の取得と検証（30-90 の範囲制限）
 - **画像処理モード**: `.core/image.js` - 3 つの処理モード（高速処理、バランス処理、高圧縮処理）
 - **WebP 詳細設定**: `.core/image.js` - preset、reduction effort、effort 設定による高精度圧縮制御
 - **安定性向上（切断/ストリーミング）**:
@@ -115,26 +116,25 @@
 
 ### ⚡ 高性能キャッシュシステム
 
-- **LRU キャッシュ**: ディレクトリリストとファイル統計の高速キャッシュ
-- **画像キャッシュ**: 1MB 以上の画像のみキャッシュ対象
-- **自動クリーンアップ**: 5 分 TTL で古いキャッシュを自動削除
+- **LRU キャッシュ**: WebDAV のディレクトリ一覧を最長60秒間保持します。画像のファイル情報は毎回読み直します。
+- **画像キャッシュ**: ディスク保存の下限は既定で1MBです。メモリには別の容量制限があります。
+- **自動クリーンアップ**: 起動時と30分ごとに、保存期間を過ぎたディスクキャッシュを削除します。
 - **重複変換防止**: 同じ画像の同時変換要求を効率的に処理
-- **失敗バックオフ**: 変換失敗時の再試行制御
 - **ストリーム安全化**: キャッシュ配信中のストリーム例外を 500 応答でフェイルセーフ
 
 **実装箇所**:
 
 - **キャッシュ設定**: `.core/cache.js` - キャッシュディレクトリ、TTL、クリーンアップ間隔の設定（ファイルベースキャッシュ、原子的更新、TTL 管理）
-- **LRU キャッシュ**: `.core/webdav.js` - ディレクトリリストとファイル統計の LRU キャッシュインスタンス（LRU アルゴリズム、メモリ制限、分離設計）
-- **キャッシュラッパー**: `.core/webdav.js` - `readdirSyncWrap`、`statSyncWrap`等のキャッシュ機能付きファイルシステム関数（ストリーミング読み込み、エラーハンドリング）
+- **一覧取得**: `.core/webdav.js` の `readDirCached` は PROPFIND の一覧にだけ `MAX_LIST` を適用します。
+- **更新の反映**: WebDAV で変更した場合は該当する一覧と作品プレビューのキャッシュを破棄します。外部で追加した項目はプレビューに反映されるまで最大10秒かかります。
 - **画像キャッシュ**: `.core/webdav.js` - キャッシュキー生成とキャッシュパス設定（SHA-256 ハッシュ、変更検知、衝突回避、Windows パス長制限対策）
-- **重複変換防止**: `.core/image.js` - in-flight 変換管理（in-flight deduplication、タイムアウト制御、失敗バックオフ）
-- **失敗バックオフ**: `.core/image.js` - 失敗記録と再試行制御（連続失敗時の再試行制御、リトライ制限）
+- **重複変換防止**: `.core/image.js` - in-flight 変換管理（in-flight deduplication、タイムアウト制御）
 - **自動クリーンアップ**: `.core/cache.js` - `cleanupCache`関数による定期クリーンアップ（非同期処理、TTL 期限切れファイル削除）
 
 ### 📊 統計・メトリクス
 
 - **削減量の可視化**: 画像変換とテキスト圧縮で節約できたバイト数・削減率・最大削減量を継続集計
+- **画像の部分取得**: Range 応答は件数と実際に送ったバイト数を別に集計します。
 - **キャッシュヒット追跡**: キャッシュ経由レスポンス数やリクエスト総数を記録し、効果を即座に確認
 - **Web UI ダッシュボード**: 設定画面下部でライト/ダーク対応のサマリカードとカテゴリ別テーブルを表示（15 秒ごと自動更新＆手動更新ボタン付き）
 - **API/ログ連携**: `/setting/stats` エンドポイントまたは `logs/stats.json` を参照して外部可視化基盤へ転送可能
@@ -151,9 +151,9 @@
 - **改良した並列実行**: 複数の画像を同時に変換可能（設定値に応じて最大 32 並列）
 - **システム情報自動検出**: CPU 数とメモリ情報から推奨並列数を自動算出
 - **UI 上限自動設定**: 設定画面の並列数上限をシステム情報に基づいて動的に設定
-- **動的並列制御**: config.txt の変更で並列数をリアルタイム調整可能
+- **動的並列制御**: config.json の変更で並列数をリアルタイム調整可能
 - **in-flight 重複防止**: 同一画像の同時変換要求を効率的に統合
-- **タイムアウト管理**: 長時間残っている変換処理を自動クリーンアップ
+- **タイムアウト管理**: Sharp の変換に制限時間を設け、長時間待機している処理はログに記録します。
 - **最上位例外捕捉**: 変換ハンドラ全体を `catch` で保護して継続動作
 
 **実装箇所**:
@@ -174,10 +174,10 @@
 - **ファイルアクセス制限**: ルートディレクトリ外へのアクセスを拒否
 - **並列処理制限**: 設定値に応じた適切な並列度制御
 - **HTTP 圧縮**: gzip 圧縮による通信量削減
-- **条件付きレスポンス**: 画像キャッシュの `ETag` / `Last-Modified` に基づく `304 Not Modified`
+- **条件付きレスポンス**: 変換済み画像キャッシュの `ETag`（元画像は `Last-Modified` にも対応）に基づく `304 Not Modified`
 - **Range 応答**: 変換済み WebP キャッシュと元画像レスポンスの `206 Partial Content`
 - **動的設定読み込み**: 設定ファイルの変更を自動反映
-- **設定値検証**: config.txt の入力規則チェックと自動修正
+- **設定値検証**: config.json の入力規則チェックと自動修正
 
 **実装箇所**:
 
@@ -185,17 +185,17 @@
 - **Depth: infinity 拒否**: `.core/webdav.js` - WebDAV リクエスト前処理ミドルウェア（PROPFIND、Depth: infinity、セキュリティ対策、DoS 攻撃防止）
 - **並列処理制限**: `main.js` 93-133 行 - Sharp の動的並列度制御（メモリ枯渇と CPU 過負荷の防止）
 - **アクセス制限**: `.core/webdav.js` - プラットフォーム別のパス比較によるアクセス制御（Windows/Unix 系対応、大文字小文字区別）
-- **HTTP 圧縮**: `.core/webdav.js` - WebDAV テキストレスポンスの gzip 圧縮（圧縮閾値設定、ヘッダー確定前の一元処理）
+- **HTTP 圧縮**: `.core/webdav-compression.js` - 通常のテキスト応答は 256 KiB、`PROPFIND` の一覧は 2 MiB まで gzip の対象にします。大きなファイル、バイナリ、部分応答はストリーム配信します。
 - **304/Range 応答**: `.core/webdav.js` - `If-None-Match` / `If-Modified-Since` / `Range` ヘッダー処理
 - **動的設定読み込み**: `.core/config.js` - `loadConfig`関数による設定ファイル監視と動的更新（差分検出、型変換、ログ出力）
 - **設定値検証**: `.core/config.js` - `validateConfigValue`関数による入力規則チェック（数値範囲、真偽値、時刻形式、パス形式の検証）
 
 ### 🎨 設定画面システム
 
-- **Web UI**: `localhost:1900/setting`でアクセス可能な設定画面
+- **Web UI**: サーバーを実行しているPCの `/setting` からアクセス
 - **テンプレート機能**: 画質テンプレート（元画質、最低画質、低画質、中画質、高画質）
 - **ダークモード対応**: 自動切り替えと手動切り替え
-- **リアルタイム保存**: 設定変更の即座反映
+- **設定保存**: 実行中に変更できる項目は次回の設定読み込みで反映
 - **直感的 UI**: スライダー、セレクトボックス、トグルスイッチ
 - **階層表示（子項目インデント）**: 折り畳み対象の子項目にインデント表示を追加（`.row.child`）
 - **詳細設定の初期展開**: 「詳細設定」をオンにしている場合、初期表示で関連項目を展開
@@ -210,7 +210,7 @@
 
 ### 🚀 単一サーバー動的設定
 
-- **動的設定**: config.txt の変更で即座に反映（サーバー再起動不要）
+- **動的設定**: `config.json` の動的設定を約10秒間隔で読み込み
 - **画像処理モード**: 3 つの処理モードを動的に切り替え可能
 - **パラメータ調整**: 品質、サイズ、キャッシュ設定等をリアルタイムで調整
 - **WebP 詳細設定**: preset、reduction effort、effort 設定の動的変更
@@ -314,10 +314,29 @@ npm start
 
 ### アクセス方法
 
-起動後、以下の URL でアクセス可能：
+接続先は `config.json` の `PORT` を使います。このリポジトリの設定例は 8080 です。
 
-- **WebDAV サーバー**: <http://localhost:1900/> (config.txt の PORT 設定で変更可能)
-- **設定画面**: <http://localhost:1900/setting> (Web UI 設定画面)
+- **WebDAV** — <http://localhost:8080/>。既定では認証なしの読み取り専用です。
+- **設定画面** — <http://127.0.0.1:8080/setting>。管理者パスワードが未設定の場合、サーバー自身から直接開けます。
+- **LANの端末で設定画面を開く** — `config.json` の `SETTINGS_LAN_SUBNET` に利用するプライベートIPv4サブネット（例 `192.168.3.0/24`）を設定して再起動します。このPCと指定LANの端末から、サーバーのIPアドレスを指定した直接接続でパスワードなしで開けます（例 `http://192.168.3.3:8080/setting`）。設定値を削除して再起動すると、LANの端末からは HTTPS と管理者認証が必要になります。
+- **画像変換コマンド** — `MAGICK_PATH` はサーバー上の `config.json` または起動時の環境変数で指定します。
+- **書き込みを許可する場合** — `config.json` に `"WEBDAV_WRITE_ENABLED": true` を加えて再起動し、WebDAV クライアントに管理者の認証情報を設定します。書き込みにはサーバーを実行する OS ユーザーの書き込み権限も必要です。
+- **書き込み中の保護** — PUT は保存先と同じ親フォルダで受信し、完了後に置き換えます。上書き MOVE でフォルダを退避した場合は、移動失敗時に復元を試みます。復元も失敗した場合はログに退避先が出るので、内容を確認するまで残してください。作業用の `.webdav-write-<UUID>` は配信対象から除外します。
+
+管理者認証を利用する場合は、PowerShell から次のように起動し、ユーザー名 `admin` で認証します。
+
+```powershell
+$env:WEBDAV_ADMIN_PASSWORD = Read-Host '管理者パスワード' -MaskInput
+npm start
+```
+
+### 停止・再起動と稼働確認
+
+`npm run stop` と `npm run restart` は、この起動先に登録された WebDAV プロセスを対象にします。停止や再起動では新規受付を止め、進行中の転送を最長30秒待ちます。`stopall` と `stop:all` は `stop` の別名です。`npm run status` は PID、稼働状態、実際の待受ポート、設定ポートを表示します。`npm run monitor` では CPU 時間とメモリを確認でき、`npm run health:check` は対象が転送を受け付けていない間は終了コード1を返します。
+
+手動・計画再起動では、停止前に設定ファイルとTLSの証明書・秘密鍵を検証します。検証に失敗した場合は、現在の待受を継続します。
+
+運用コマンドは起動時と同じ OS ユーザー、一時ディレクトリの設定で実行してください。旧版のプロセスを更新する場合は、初回だけ元の起動元で停止してください。PM2 で監視している場合は、PM2 の停止・再起動コマンドを使います。
 
 ### モバイル・タブレットでのアクセス
 
@@ -333,7 +352,7 @@ npm start
 
 1. アプリをインストール後、WebDAV サーバーを追加
 2. サーバー情報を入力：
-   - **サーバー**: `http://[PCのIPアドレス]:1900`（例：`http://192.168.1.100:1900`、config.txt で変更可能）
+   - **サーバー**: `http://[PCのIPアドレス]:[設定ポート]`（例：`http://192.168.1.100:8080`）
    - **ユーザー名**: 空欄（認証なし）
    - **パスワード**: 空欄（認証なし）
 3. 接続してファイルにアクセス
@@ -399,10 +418,12 @@ HTTPSモードでサーバーを起動するには、SSL証明書と秘密鍵フ
    openssl x509 -req -days 365 -in certificate.csr -signkey private.key -out certificate.crt
    ```
 
-6. `config.txt`に設定を追加:
-   ```txt
-   SSL_CERT_PATH=ssl/certificate.crt
-   SSL_KEY_PATH=ssl/private.key
+6. `config.json` の既存オブジェクトに次のキーを追加します。
+   ```json
+   {
+     "SSL_CERT_PATH": "ssl/certificate.crt",
+     "SSL_KEY_PATH": "ssl/private.key"
+   }
    ```
 
 **注意**: 自己署名証明書はブラウザで警告が表示されます。開発環境でのみ使用してください。
@@ -433,10 +454,12 @@ mkcertを使用すると、ローカル開発用の信頼された証明書を�
    ```
    これで`localhost+2.pem`（証明書）と`localhost+2-key.pem`（秘密鍵）が生成されます。
 
-4. `config.txt`に設定を追加:
-   ```txt
-   SSL_CERT_PATH=ssl/localhost+2.pem
-   SSL_KEY_PATH=ssl/localhost+2-key.pem
+4. `config.json` の既存オブジェクトに次のキーを追加します。
+   ```json
+   {
+     "SSL_CERT_PATH": "ssl/localhost+2.pem",
+     "SSL_KEY_PATH": "ssl/localhost+2-key.pem"
+   }
    ```
 
 #### 方法3: Let's Encrypt（本番環境用）
@@ -459,10 +482,12 @@ mkcertを使用すると、ローカル開発用の信頼された証明書を�
    - 証明書: `/etc/letsencrypt/live/yourdomain.com/fullchain.pem`
    - 秘密鍵: `/etc/letsencrypt/live/yourdomain.com/privkey.pem`
 
-4. `config.txt`に設定を追加:
-   ```txt
-   SSL_CERT_PATH=/etc/letsencrypt/live/yourdomain.com/fullchain.pem
-   SSL_KEY_PATH=/etc/letsencrypt/live/yourdomain.com/privkey.pem
+4. `config.json` の既存オブジェクトに次のキーを追加します。
+   ```json
+   {
+     "SSL_CERT_PATH": "/etc/letsencrypt/live/yourdomain.com/fullchain.pem",
+     "SSL_KEY_PATH": "/etc/letsencrypt/live/yourdomain.com/privkey.pem"
+   }
    ```
 
 **注意**: Let's Encryptの証明書は90日で期限切れになるため、自動更新の設定が必要です。
@@ -476,25 +501,15 @@ mkcertを使用すると、ローカル開発用の信頼された証明書を�
 ├── ssl/
 │   ├── certificate.crt  (または fullchain.pem)
 │   └── private.key     (または privkey.pem)
-├── config.txt
+├── config.json
 └── main.js
 ```
 
-#### 設定例
-
-`config.txt`に以下のように設定します:
-
-```txt
-# SSL/HTTPS設定
-SSL_CERT_PATH=ssl/certificate.crt
-SSL_KEY_PATH=ssl/private.key
-```
-
-証明書が設定されていない場合、サーバーはHTTPモードで起動します（後方互換性）。
+証明書と秘密鍵のパスがどちらも未設定の場合は HTTP で起動します。片方だけの指定や、読み込めない証明書・秘密鍵は起動エラーになります。設定画面で画質などを保存しても TLS の設定値は保持されます。
 
 ### 設定画面での設定変更
 
-**Web UI 設定画面**: <http://localhost:1900/setting>
+**Web UI 設定画面** — サーバーを実行しているPCで `/setting` を開いてください。`PORT`、`ROOT_PATH`、TLS、書き込み有効化、管理者パスワードの変更は次回起動時に反映されます。
 
 設定画面では以下の操作が可能です：
 
@@ -502,107 +517,83 @@ SSL_KEY_PATH=ssl/private.key
 - **スライダー調整**: 画像サイズ、品質、WebP 設定の直感的な調整
 - **モード選択**: 画像処理モード（高速、バランス、高圧縮）
 - **詳細設定**: WebP preset、reduction effort、effort 設定
-- **リアルタイム保存**: 設定変更の即座反映
+- **設定保存**: 実行中に変更できる項目は次回の設定読み込みで反映
 
 ### サーバー設定の変更
 
-**実装箇所**: `config.txt`
+`config.json` の既存オブジェクトで各キーを編集します。
 
-`config.txt` ファイルを編集してサーバー設定を変更：
-
-```txt
-# サーバー設定
-PORT=1900
-ROOT_PATH=Z:/書籍
-MAX_LIST=1280
+```json
+{
+  "PORT": 8080,
+  "ROOT_PATH": "Z:/書籍",
+  "MAX_LIST": 1280
+}
 ```
 
-### 動的設定ファイル (`config.txt`)
+### 動的設定ファイル (`config.json`)
 
-**実装箇所**: `.core/config.js`
+実行中に変更できる設定は、プロジェクト直下の `config.json` から約10秒間隔で読み込みます。
 
-サーバー再起動なしで設定を変更できる動的設定ファイル機能：
+設定画面には保存後の確定値と、再起動が必要な項目が表示されます。設定ファイルからキーを削除すると、起動時の環境変数の値が使われます。環境変数もなければ既定値に戻ります。
 
-#### 設定ファイルの場所
-
-```コマンドライン
-./config.txt
-```
+レート制限が有効な場合、接続元IPごとに `RATE_LIMIT_WINDOW_MS` 内で `RATE_LIMIT_REQUESTS` 件を受け付けます。超過時は `429` と `Retry-After` を返します。リバースプロキシ経由ではプロキシのIP単位で数えます。
 
 #### 対応設定項目
 
 | 設定項目                | 説明                                | デフォルト値    | 有効範囲         | 例                                                       |
 | ----------------------- | ----------------------------------- | --------------- | ---------------- | -------------------------------------------------------- |
-| `PHOTO_SIZE`            | 画像リサイズサイズ                  | `640`           | 100-8192px       | `640`, `1024`, `1920`                                    |
-| `DEFAULT_QUALITY`       | デフォルト品質                      | `30`            | 10-100           | `40`, `70`, `85`                                         |
+| `PHOTO_SIZE`            | 画像リサイズサイズ                  | `1024`           | 100-8192px       | `640`, `1024`, `1920`                                    |
+| `DEFAULT_QUALITY`       | デフォルト品質                      | `70`            | 10-100           | `40`, `70`, `85`                                         |
 | `MAX_LIST`              | 最大リスト数                        | `1280`          | 10-10000         | `896`, `1024`, `4096`                                    |
 | `IMAGE_MODE`            | 画像処理モード                      | `2`             | 1-3              | `1`(高速), `2`(バランス), `3`(高圧縮)                    |
 | `CACHE_TTL_MS`          | キャッシュ有効期間（ミリ秒）        | `300000` (5 分) | 1 分-24 時間     | `600000`, `1800000`                                      |
 | `CACHE_MIN_SIZE`        | キャッシュ最小サイズ（バイト）      | `1048576` (1MB) | 1KB-100MB        | `2097152`, `524288`                                      |
 | `COMPRESSION_ENABLED`   | HTTP 圧縮の有効/無効                | `true`          | `true`/`false`   | `true`, `false`                                          |
 | `COMPRESSION_THRESHOLD` | 圧縮閾値（0.0-1.0）                 | `0.3` (30%)     | 0.0-1.0          | `0.2`, `0.5`                                             |
-| `MAX_CONCURRENCY`       | 最大並列処理数                      | `2`             | 1-32             | `4`, `8`, `16`                                           |
-| `SHARP_MEMORY_LIMIT`    | Sharp メモリキャッシュ制限（MB）    | `64`            | 16-4096MB        | `128`, `256`, `1024`                                     |
-| `SHARP_PIXEL_LIMIT`     | Sharp ピクセル制限                  | `10000000`      | 1M-1000M         | `25000000`, `100000000`                                  |
+| `MAX_CONCURRENCY`       | 最大並列処理数                      | `16`             | 1-32             | `4`, `8`, `16`                                           |
+| `SHARP_MEMORY_LIMIT`    | Sharp メモリキャッシュ制限（MB）    | `256`            | 16-8192MB        | `128`, `256`, `1024`                                     |
+| `SHARP_PIXEL_LIMIT`     | Sharp ピクセル制限                  | `50000000`      | 1M-1000M         | `25000000`, `100000000`                                  |
 | `RATE_LIMIT_ENABLED`    | レート制限の有効/無効               | `true`          | `true`/`false`   | `true`, `false`                                          |
 | `RATE_LIMIT_REQUESTS`   | 1 分間あたりのリクエスト数          | `50`            | 1-1000           | `100`, `300`, `500`                                      |
 | `RATE_LIMIT_WINDOW_MS`  | レート制限時間窓（ミリ秒）          | `60000`         | 1 秒-5 分        | `30000`, `120000`                                        |
-| `RATE_LIMIT_QUEUE_SIZE` | レート制限キューサイズ              | `100`           | 10-1000          | `200`, `500`                                             |
-| `STACK_MAX_SIZE`        | スタック最大サイズ                  | `100`           | 50-500           | `200`, `300`                                             |
-| `WEBP_EFFORT`           | WebP 圧縮努力レベル                 | `1`             | 0-6              | `0`(最速), `3`(標準), `6`(最高圧縮)                      |
-| `WEBP_EFFORT_FAST`      | WebP 圧縮努力レベル（高速モード用） | `0`             | 0-2              | `0`(最速), `1`(標準), `2`(高圧縮)                        |
+| `RATE_LIMIT_QUEUE_SIZE` | 旧設定（現在は未使用）              | `100`           | 10-1000          | `200`, `500`                                             |
+| `STACK_MAX_SIZE`        | 旧設定（現在は未使用）                  | `250`           | 50-500           | `200`, `300`                                             |
+| `WEBP_EFFORT`           | バランスモードの圧縮努力レベル                 | `1`             | 0-6              | `0`(最速), `3`(標準), `6`(最高圧縮)                      |
+| `WEBP_EFFORT_FAST`      | WebP 圧縮努力レベル（高速モード用） | `0`             | 0-6              | `0`(最速), `1`(標準), `2`(高圧縮)                        |
 | `WEBP_PRESET`           | WebP プリセット                     | `default`       | 有効なプリセット | `default`, `photo`, `picture`, `drawing`, `icon`, `text` |
-| `WEBP_REDUCTION_EFFORT` | WebP reduction effort               | `0`             | 0-6              | `0`(最速), `3`(標準), `6`(最高圧縮)                      |
+| `WEBP_REDUCTION_EFFORT` | ImageMagick 互換用（ファイル専用、Sharp には不使用） | `0` | 0-6 | `0` |
+
+#### 画像処理モード
+
+Sharp の高速モードは幅を基準にし、回転補正を省きます。バランスと高圧縮は EXIF による回転後の短辺を基準にします。高圧縮では品質の指定を維持し、圧縮努力を6に固定して smartDeblock を有効にします。変換には時間がかかり、画像によってはバランスモードよりファイルが大きくなる場合もあります。
 
 #### 設定ファイル例
 
-```txt
-# WebDAV画像変換サーバー設定ファイル
-# 設定変更後、サーバーの自動再読み込み（10秒以内）
-
-# 圧縮設定
-COMPRESSION_ENABLED=true
-COMPRESSION_THRESHOLD=0.3
-
-# 画像変換設定
-PHOTO_SIZE=640
-DEFAULT_QUALITY=30
-# 画像処理モード: 1=高速処理(effort=0,smartSubsample=false,回転補正なし), 2=バランス(effort=1,smartSubsample=true,回転補正あり), 3=高圧縮(effort=1,smartSubsample=true,回転補正あり,最適リサイズ)
-IMAGE_MODE=2
-
-# WebP詳細設定
-WEBP_EFFORT=1
-WEBP_EFFORT_FAST=0
-WEBP_PRESET=default
-WEBP_REDUCTION_EFFORT=0
-
-# キャッシュ設定（ミリ秒）- Ryzen 3950X・64GB最適化
-CACHE_TTL_MS=600000
-CACHE_MIN_SIZE=2097152
-
-# メモリ管理設定（大量アクセス対策）- Ryzen 3950X・64GB最適化
-MAX_CONCURRENCY=16
-SHARP_MEMORY_LIMIT=1024
-SHARP_PIXEL_LIMIT=100000000
-
-# レート制限設定（大量アクセス対策）- Ryzen 3950X・64GB最適化
-RATE_LIMIT_ENABLED=true
-RATE_LIMIT_REQUESTS=300
-RATE_LIMIT_WINDOW_MS=60000
-RATE_LIMIT_QUEUE_SIZE=500
-
-# 並列処理設定 - Ryzen 3950X・64GB最適化
-MAX_CONCURRENCY=16
-
-# サーバー設定
-MAX_LIST=1280
-
-# 再起動設定
-RESTART_ENABLED=false
-RESTART_TIME=12:10
-
-# ImageMagick設定
-MAGICK_PATH=magick
+```json
+{
+  "COMPRESSION_ENABLED": true,
+  "COMPRESSION_THRESHOLD": 0.3,
+  "PHOTO_SIZE": 640,
+  "DEFAULT_QUALITY": 30,
+  "IMAGE_MODE": 2,
+  "WEBP_EFFORT": 1,
+  "WEBP_EFFORT_FAST": 0,
+  "WEBP_PRESET": "default",
+  "WEBP_REDUCTION_EFFORT": 0,
+  "CACHE_TTL_MS": 600000,
+  "CACHE_MIN_SIZE": 2097152,
+  "MAX_CONCURRENCY": 16,
+  "SHARP_MEMORY_LIMIT": 1024,
+  "SHARP_PIXEL_LIMIT": 100000000,
+  "RATE_LIMIT_ENABLED": true,
+  "RATE_LIMIT_REQUESTS": 300,
+  "RATE_LIMIT_WINDOW_MS": 60000,
+  "MAX_LIST": 1280,
+  "RESTART_ENABLED": false,
+  "RESTART_TIME": "12:10",
+  "MAGICK_PATH": "magick"
+}
 ```
 
 #### 設定変更の反映
@@ -622,7 +613,7 @@ MAGICK_PATH=magick
 
 ```コマンドライン
 [2025-10-05T12:55:30] WARN: [設定値無効] MAX_CONCURRENCY: "50" → デフォルト値 16 を使用 (並列数は1-32の範囲)
-[2025-10-05T12:55:30] WARN: [設定値無効] DEFAULT_QUALITY: "abc" → デフォルト値 80 を使用 (数値が無効)
+[2025-10-05T12:55:30] WARN: [設定値無効] DEFAULT_QUALITY: "abc" → デフォルト値 70 を使用 (数値が無効)
 [2025-10-05T12:55:30] WARN: [設定値無効] COMPRESSION_ENABLED: "yes" → デフォルト値 true を使用 (真偽値はtrue/false)
 ```
 
@@ -641,12 +632,12 @@ MAGICK_PATH=magick
 ```javascript
 // 並列制御の初期化
 const pLimit = require("./p-limit-compat");
-let conversionLimit = pLimit(getMaxConcurrency());
+const conversionLimit = pLimit(getMaxConcurrency());
 
 // 並列数を再初期化する関数（設定変更時に呼び出し）
 function reinitializeConcurrency() {
   const newConcurrency = getMaxConcurrency();
-  conversionLimit = pLimit(newConcurrency);
+  conversionLimit.concurrency = newConcurrency;
   logger.info(`[並列制御再初期化] 最大並列数: ${newConcurrency}`);
 }
 ```
@@ -674,7 +665,7 @@ const getCacheTTL = () => getDynamicConfig("CACHE_TTL_MS", 5 * 60 * 1000); // 5�
 
 - **圧縮対象**: WebDAV レスポンス（XML、HTML、JSON、テキスト）
 - **圧縮アルゴリズム**: gzip
-- **圧縮設定**: レベル 9、メモリレベル 9、ウィンドウビット 15
+- **圧縮設定**: レベル 5、メモリレベル 8、ウィンドウビット 15
 - **圧縮閾値**: デフォルト 30%（設定ファイルで変更可能）
 - **最小サイズ**: 1KB 未満のファイルは圧縮しない
 
@@ -695,72 +686,13 @@ export COMPRESSION_ENABLED="true"    # 圧縮機能の有効/無効
 export COMPRESSION_THRESHOLD="0.3"   # 圧縮閾値（0.0-1.0）
 ```
 
-### 自動再起動機能
+### 計画再起動
 
-**実装箇所**: `main.js` 122-169 行
+`config.json` に `"RESTART_ENABLED": true` を設定すると、`RESTART_TIME` の時刻（日本時間、既定 `12:10`）に再起動を予告します。
 
-毎日特定時刻にプロセスを自動再起動し、メモリリークやリソース問題を防止します。
+予告の5分後に新規受付を停止し、進行中の転送を最長30秒待ちます。待機期限に達した接続は切断し、同じプロセスで最新の設定を読み込んで待ち受けを再開します。PIDとプロセス内のキャッシュは引き継がれます。初回起動・再待受ともポートが使用中なら、プロセスは終了コード1を返します。
 
-#### 設定方法
-
-```bash
-# Windows (コマンドプロンプト)
-set RESTART_ENABLED=true
-set RESTART_TIME=03:00
-node main.js
-
-# Windows (PowerShell)
-$env:RESTART_ENABLED="true"
-$env:RESTART_TIME="03:00"
-node main.js
-
-# Linux/macOS
-export RESTART_ENABLED="true"
-export RESTART_TIME="03:00"
-node main.js
-```
-
-#### 設定オプション
-
-| 環境変数          | 説明                  | デフォルト | 例                   |
-| ----------------- | --------------------- | ---------- | -------------------- |
-| `RESTART_ENABLED` | 再起動機能の有効/無効 | `false`    | `"true"`, `"false"`  |
-| `RESTART_TIME`    | 再起動時刻（JST）     | `"03:00"`  | `"02:30"`, `"14:00"` |
-
-#### 動作仕様
-
-- **チェック間隔**: 1 分間隔で現在時刻をチェック
-- **予告機能**: 再起動 5 分前にログで予告
-- **グレースフルシャットダウン**: 既存接続の完了を待ってから再起動
-- **重複防止**: 同日の重複再起動を防止
-- **ログ出力**: 再起動予告と実行ログを記録
-
-#### 使用例
-
-```bash
-# 毎日午前3時に再起動
-export RESTART_ENABLED="true"
-export RESTART_TIME="03:00"
-
-# 毎日午後2時に再起動
-export RESTART_ENABLED="true"
-export RESTART_TIME="14:00"
-
-# 再起動機能を無効化
-export RESTART_ENABLED="false"
-```
-
-#### プロセス管理ツールとの連携
-
-PM2 などのプロセス管理ツールと組み合わせることで、完全な自動復旧が可能です：
-
-```bash
-# PM2での起動例
-pm2 start main.js --name webdav-server --restart-delay 5000
-
-# 環境変数付きで起動
-RESTART_ENABLED=true RESTART_TIME=03:00 pm2 start main.js
-```
+PM2などでプロセス全体を定期的に入れ替える運用では、監視ツールの再起動機能を使用してください。
 
 ## 技術的詳細
 
@@ -776,14 +708,13 @@ RESTART_ENABLED=true RESTART_TIME=03:00 pm2 start main.js
 
 - **多層キャッシュ**: LRU メモリキャッシュ + ファイルベースキャッシュの組み合わせ
 - **in-flight deduplication**: 同一画像の同時変換要求を効率的に統合
-- **失敗バックオフ**: 連続失敗時の再試行制御によるサーバー保護
 
 #### 並列処理最適化
 
 - **改良した並列実行**: `.core/p-limit-compat.js` のローカル limiter による並列処理で、複数画像を同時に変換
 - **並列数制限**: 設定値に応じた同時実行数の制御（メモリ枯渇・CPU 過負荷防止）
 - **in-flight 管理**: 重複変換防止とタイムアウト管理による安定性向上
-- **動的並列制御**: config.txt の MAX_CONCURRENCY でリアルタイム調整可能（再起動不要）
+- **動的並列制御**: config.json の MAX_CONCURRENCY でリアルタイム調整可能（再起動不要）
 
 #### セキュリティ設計
 
@@ -798,7 +729,7 @@ RESTART_ENABLED=true RESTART_TIME=03:00 pm2 start main.js
 **実装箇所**: `main.js` 93-133 行
 
 - **システム情報自動検出**: CPU 数とメモリ情報から推奨並列数を自動算出
-- **並列処理**: 設定値に応じた最適な並列度（config.txt の MAX_CONCURRENCY で制御）
+- **並列処理**: 設定値に応じた最適な並列度（config.json の MAX_CONCURRENCY で制御）
 - **メモリキャッシュ**: 設定値に応じたメモリキャッシュ（同一画像の再変換高速化）
 - **ファイルキャッシュ**: 150 個のファイルキャッシュ（ディスク I/O 最適化）
 - **アイテムキャッシュ**: 300 個のアイテムキャッシュ（メタデータ取得高速化）
@@ -807,9 +738,9 @@ RESTART_ENABLED=true RESTART_TIME=03:00 pm2 start main.js
 
 **実装箇所**: キャッシュシステム
 
-- **ディレクトリリストキャッシュ**: 200,000 エントリ（1 時間 TTL、LRU アルゴリズム、メモリ制限）
-- **ファイル統計キャッシュ**: 1,000,000 エントリ（1 時間 TTL、分離設計、TTL 管理）
-- **画像変換結果キャッシュ**: ファイルベース（5 分 TTL、原子的更新、競合回避）
+- **ディレクトリ一覧**: WebDAV は最大10,000件の一覧を60秒間、プレビューは最大64件の一覧を10秒間保持します。
+- **ファイル情報**: PROPFIND の同じ応答内で共有します。画像配信では元ファイルの更新を毎回確認します。
+- **画像変換結果**: ディスクの保存期間は既定で5分です。期限を過ぎたファイルは次回の掃除で削除します。
 
 ### 並列処理制御
 
@@ -817,7 +748,6 @@ RESTART_ENABLED=true RESTART_TIME=03:00 pm2 start main.js
 
 - **ローカル limiter**: 設定値による最大並列度制御（メモリ枯渇と CPU 過負荷の防止）
 - **in-flight dedupe**: 重複変換要求の効率的な処理（同一キーの変換要求統合、タイムアウト制御）
-- **失敗バックオフ**: 変換失敗時の再試行制御（連続失敗時の再試行制御、リトライ制限）
 - **動的再初期化**: 設定変更時の並列制御自動再初期化（再起動不要）
 - **システム情報 API**: `/setting/sysinfo`エンドポイントで CPU・メモリ情報と推奨値を取得可能
 
@@ -842,7 +772,7 @@ RESTART_ENABLED=true RESTART_TIME=03:00 pm2 start main.js
 **解決方法**:
 
 - ImageMagick をインストールする
-- 環境変数 `MAGICK_PATH` を設定する
+- サーバー上の `config.json` または起動時の環境変数で `MAGICK_PATH` を設定する
 - Sharp のみで動作するため、ImageMagick は必須ではありません
 
 #### 3. キャッシュディレクトリの権限エラー
@@ -895,7 +825,7 @@ du -sh Y:/caches/webdav/tmp
 ```コマンドライン
 プロジェクトルート/
 ├── main.js (149行) - メインエントリーポイント
-├── config.txt - 動的設定ファイル
+├── config.json - 動的設定ファイル
 ├── .core/
 │   ├── config.js (460行) - 設定管理・検証・動的読み込み
 │   ├── cache.js (148行) - キャッシュシステム管理
@@ -958,17 +888,15 @@ du -sh Y:/caches/webdav/tmp
 | `initializeCacheSystem()`      | .core/cache.js  | キャッシュシステム初期化（ディレクトリ作成、権限確認）                           |
 | `startWebDAV()`                | .core/webdav.js | WebDAV サーバー起動メイン関数（単一サーバー、ハイブリッド処理）                  |
 | `CachedFileSystem`             | .core/webdav.js | キャッシュ機能付き WebDAV ファイルシステム（LRU キャッシュ統合）                 |
-| `safeResolve()`                | .core/webdav.js | セキュアなパス解決（パストラバーサル対策、プラットフォーム対応）                 |
+| `resolveUnderRoot()` | .core/archive-path.js | 書庫内のパスを解決 |
 | `convertAndRespond()`          | .core/image.js  | 画像変換・レスポンス送信（Sharp/ImageMagick、原子的更新）                        |
 | `convertAndRespondWithLimit()` | .core/image.js  | 並列制限付き画像変換（ローカル limiter による並列処理、in-flight 管理、重複防止） |
 | `parseRange()`                 | .core/webdav.js | `Range` ヘッダーを解析し、画像キャッシュの部分応答に利用                         |
 | `handleConditionalAndRange()`  | .core/webdav.js | `304 Not Modified` と `206 Partial Content` の共通判定                           |
 | `reinitializeConcurrency()`    | .core/image.js  | 並列制御の動的再初期化（設定変更時に自動実行）                                   |
 | `getSystemInfo()`              | main.js         | システム情報取得（CPU 数、メモリ情報、推奨値算出）                               |
-| `readdirSyncWrap()`            | .core/webdav.js | 同期ディレクトリ読み込みキャッシュ（ストリーミング読み込み、MAX_LIST 制限）      |
-| `statSyncWrap()`               | .core/webdav.js | 同期ファイル統計キャッシュ（エラーハンドリング、デフォルト値）                   |
-| `readdirPWrap()`               | .core/webdav.js | 非同期ディレクトリ読み込みキャッシュ（非同期 opendir、エラー回復）               |
-| `statPWrap()`                  | .core/webdav.js | 非同期ファイル統計キャッシュ（Promise 対応、エラー処理）                         |
+| `readDirCached()` | .core/webdav.js | PROPFIND の一覧取得 |
+| `SafePhysicalFileSystem` | .core/safe-dav-writes.js | PUT と MOVE 時のファイル保護 |
 
 ### データフロー
 
@@ -976,7 +904,7 @@ du -sh Y:/caches/webdav/tmp
 2. **設定監視**: main.js → 10 秒間隔で設定ファイル監視 → 設定値検証 → 差分検出 → Sharp 設定・並列制御再初期化
 3. **リクエスト受信**: .core/webdav.js → HTTP サーバー → セキュアパス解決 → 画像拡張子判定
 4. **並列処理**: .core/webdav.js → 画像変換リクエスト → 非同期関数で直接実行 → ローカル limiter による並列制御
-5. **画像キャッシュ応答**: .core/webdav.js → ETag/Last-Modified 判定 → 304 または Range 応答 → キャッシュ送信
+5. **画像キャッシュ応答**: .core/webdav.js → 変換条件を含む ETag 判定 → 304 または Range 応答 → キャッシュ送信
 6. **画像変換**: .core/image.js → 並列制限チェック → in-flight 重複チェック → キャッシュキー生成 → キャッシュチェック → Sharp/ImageMagick 変換 → 原子的キャッシュ更新 → ストリーミングレスポンス
 7. **WebDAV 処理**: .core/webdav.js → ファイルシステム操作 → LRU キャッシュ活用 → セキュリティチェック → HTTP 圧縮 → レスポンス
 
@@ -986,7 +914,7 @@ du -sh Y:/caches/webdav/tmp
 
 | パラメータ | 説明     | 範囲   | デフォルト         |
 | ---------- | -------- | ------ | ------------------ |
-| `q`        | 画像品質 | 10-100 | サーバー設定による |
+| `q`        | 画像品質 | 30-90 | サーバー設定による |
 
 ### レスポンスヘッダー
 
@@ -995,7 +923,7 @@ du -sh Y:/caches/webdav/tmp
 | `Content-Type`     | `image/webp`                |
 | `Content-Length`   | ファイルサイズ              |
 | `Content-Encoding` | `gzip`（圧縮時）            |
-| `Last-Modified`    | 最終更新日時                |
+| `Last-Modified`    | 元画像の最終更新日時                |
 | `ETag`             | エンティティタグ            |
 | `Accept-Ranges`    | `bytes`（画像キャッシュ/元画像） |
 | `Content-Range`    | Range 応答時の送信範囲      |

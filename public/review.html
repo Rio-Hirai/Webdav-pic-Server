@@ -20,49 +20,71 @@
       ブラウザ向け閲覧。既定は縦スクロール、リーダー内で横スクロールにも切替可能。
       ページは横幅合わせが既定。縦幅合わせにも切替可能（review.pageFit）。
       画像は既存 WebDAV GET（WebP 変換）を img src で利用する。
-      品質・サイズはサーバー設定（DEFAULT_QUALITY / PHOTO_SIZE）に任せる（?q= は付けない）。
+      画質は未指定ならサーバー設定、選択時のみ本文の GET に template を付ける。
       /review は一覧 UI のみ担当し、サーバー本体の配信経路は変更しない。
     -->
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+        <symbol id="i-back" viewBox="0 0 24 24"><path d="m10 5-7 7 7 7m-7-7h11a6 6 0 0 1 6 6v1"/></symbol>
+        <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+        <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+        <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V5m-7 7 7-7 7 7"/></symbol>
+        <symbol id="i-clock" viewBox="0 0 24 24"><path d="M3 5v5h5M3.4 10A9 9 0 1 1 4 16m8-9v5l3 2"/></symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 14A9.3 9.3 0 0 1 10 3a9.2 9.2 0 1 0 11 11Z"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><path d="m9.5 4 .6-2h3.8l.6 2 2.8 1.6 2.1-.4 1.9 3.4-1.4 1.6v3.6l1.4 1.6-1.9 3.4-2.1-.4-2.8 1.6-.6 2h-3.8l-.6-2-2.8-1.6-2.1.4-1.9-3.4 1.4-1.6v-3.6L2.7 8.6l1.9-3.4 2.1.4Z"/><circle cx="12" cy="12" r="3.3"/></symbol>
+        <symbol id="i-pin" viewBox="0 0 24 24"><path d="m15 3 6 6-2 1-4 4-.4 4.6-9.2-9.2L10 9l4-4ZM10 14l-7 7"/></symbol>
+        <symbol id="i-tune" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+        <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></symbol>
+      </defs>
+    </svg>
+
     <header class="topbar" id="topbar">
       <div class="topbar-inner">
-        <a class="brand" href="/review" id="brandLink">作品プレビュー</a>
-        <nav class="crumbs" id="crumbs" aria-label="パンくず"></nav>
-        <div class="topbar-tools" id="topbarTools">
-          <label
-            class="toggle"
-            title="オフ推奨: 一覧の表紙変換を止めて軽くする。読むときだけ画像を取得"
-          >
-            <input type="checkbox" id="thumbsToggle" />
-            <span class="toggle-label">サムネイル</span>
-          </label>
-        </div>
+        <a class="brand" href="/review" id="brandLink" title="本棚に戻る">
+          <svg viewBox="0 0 38 36" aria-hidden="true">
+            <path fill="currentColor" d="M1 7q9-2 17 3v23q-8-5-17-3zm36 0q-9-2-17 3v23q8-5 17-3z"/>
+            <path fill="var(--paper)" d="M5 3q7 0 14 5 7-5 14-5v23q-7 0-14 4-7-4-14-4Z"/>
+            <path fill="currentColor" d="M6 4q7 0 12 4v20q-5-3-12-3zm26 0q-7 0-12 4v20q5-3 12-3z"/>
+            <path fill="#ec7946" d="M24 2.9 30 1v15l-3-1.7-3 3.4Z"/>
+          </svg>作品プレビュー
+        </a>
+        <form id="browseFilters" class="browse-filters" role="search" aria-label="フォルダ検索">
+          <label class="sr-only" for="browseQuery">フォルダ名を検索</label>
+          <svg class="icon-glyph" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="browseQuery" type="search" placeholder="この階層のフォルダを検索" autocomplete="off"
+            enterkeyhint="search" aria-keyshortcuts="/" aria-describedby="browseFilterHint" />
+          <button type="button" class="btn ghost icon-btn" id="browseClear" aria-label="クリア" title="検索をクリア" disabled>
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-close"/></svg>
+            <kbd aria-hidden="true">/</kbd>
+          </button>
+          <button type="submit" class="btn primary">検索</button>
+          <span id="browseFilterHint" class="sr-only">直下のフォルダ名を検索します。日付順はフォルダ自体の更新日時で並べます。</span>
+        </form>
         <div class="topbar-icons" id="topbarIcons">
-          <button
-            type="button"
-            class="btn ghost icon-btn"
-            id="themeToggle"
-            title="テーマ切替"
-            aria-label="テーマ切替"
-          >
-            <span class="icon-glyph" aria-hidden="true">🌙</span>
+          <a class="btn" id="resumeRead" hidden>
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-book"/></svg>
+            <span>続きから</span><span class="short-label">再開</span>
+          </a>
+          <details id="recentReads" class="recent-reads" hidden>
+            <summary aria-controls="recentPanel" title="最近読んだ作品">
+              <svg class="icon-glyph" aria-hidden="true"><use href="#i-clock"/></svg>
+              <span class="recent-label">最近読んだ作品</span>
+              <span id="recentCount"></span>
+              <svg class="icon-glyph caret" aria-hidden="true"><use href="#i-down"/></svg>
+            </summary>
+          </details>
+          <button type="button" class="btn ghost icon-btn" id="btnBack" hidden title="戻る" aria-label="戻る">
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-back"/></svg>
           </button>
-          <button
-            type="button"
-            class="btn ghost icon-btn"
-            id="btnBack"
-            hidden
-            title="戻る"
-            aria-label="戻る"
-          >
-            <span class="icon-glyph" aria-hidden="true">←</span>
+          <button type="button" class="btn ghost icon-btn" id="themeToggle" title="テーマ切替" aria-label="テーマ切替">
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-moon"/></svg>
           </button>
-          <a
-            class="btn ghost icon-btn"
-            href="/setting"
-            title="設定"
-            aria-label="設定"
-            ><span class="icon-glyph" aria-hidden="true">⚙</span></a
-          >
+          <a class="btn ghost icon-btn" href="/setting" title="設定" aria-label="設定">
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-settings"/></svg>
+          </a>
         </div>
       </div>
     </header>
@@ -83,29 +105,48 @@
 
     <main id="app">
       <section id="browseView" class="view">
-        <form id="browseFilters" class="browse-filters" role="search" aria-label="フォルダ検索">
-          <div class="browse-search">
-            <label for="browseQuery">フォルダ名を検索</label>
-            <div class="browse-search-inputs">
-              <input id="browseQuery" type="search" placeholder="フォルダ名を検索" aria-describedby="browseFilterHint" />
-              <button type="submit" class="btn">検索</button>
-              <button type="button" class="btn ghost" id="browseClear" aria-label="クリア" title="検索をクリア">
-                <span class="browse-clear-label">クリア</span>
-                <span class="browse-clear-icon" aria-hidden="true">×</span>
-              </button>
-            </div>
+        <section class="recent-panel" id="recentPanel" aria-label="最近読んだ作品" hidden>
+          <div class="recent-tools">
+            <h2>最近読んだ作品</h2>
+            <label><input id="recentEnabled" type="checkbox" /> 履歴を記録</label>
+            <button type="button" class="btn ghost" id="recentClear">履歴を全削除</button>
           </div>
-          <div class="browse-sort">
-            <span id="browseSortLabel" class="browse-sort-label">並べ替え</span>
-            <div id="browseSort" class="browse-sort-buttons" role="group" aria-labelledby="browseSortLabel" aria-describedby="browseFilterHint">
+          <ul id="recentList"></ul>
+          <p class="recent-note" id="recentNotice" role="status">
+            このブラウザに最大20件を保存します。履歴を削除したり、記録を止めたりしても読書位置は残ります。
+          </p>
+        </section>
+        <section class="pins" id="pins" aria-label="ピン留めしたフォルダ" hidden>
+          <h2><svg class="icon-glyph" aria-hidden="true"><use href="#i-pin"/></svg>ピン留め</h2>
+          <ul id="pinList"></ul>
+        </section>
+        <nav class="crumbs" id="crumbs" aria-label="パンくず" hidden></nav>
+        <div class="browse-toolbar">
+          <div class="browse-heading">
+            <h1 id="browseTitle" tabindex="-1">本棚</h1>
+            <span id="browseCount"></span>
+            <button type="button" class="btn ghost icon-btn" id="pinFolder" hidden aria-label="フォルダをピン留め" aria-pressed="false">
+              <svg class="icon-glyph" aria-hidden="true"><use href="#i-pin"/></svg>
+            </button>
+          </div>
+          <div class="browse-tools">
+            <div id="browseSort" class="browse-sort-buttons" role="group" aria-label="並べ替え" aria-describedby="browseFilterHint">
               <button type="button" class="btn" id="browseSortName" data-sort-key="name" aria-pressed="true">名前 ↑</button>
               <button type="button" class="btn" id="browseSortDate" data-sort-key="mtime" aria-pressed="false">日付</button>
             </div>
+            <label class="toggle" title="表紙を取得して表示します。フォルダが多いと時間がかかります">
+              <input type="checkbox" id="thumbsToggle" />
+              <span class="toggle-label">サムネイル</span>
+            </label>
           </div>
-          <p id="browseFilterHint" class="browse-filter-hint">対象は直下のフォルダ名です。更新日はフォルダ自身の更新日時です。</p>
-        </form>
+        </div>
+        <p id="pinNotice" class="pin-notice" role="status"></p>
         <p class="status" id="browseStatus" role="status" aria-live="polite"></p>
+        <button type="button" class="btn" id="jumpToImages" hidden></button>
         <div class="grid" id="dirGrid"></div>
+        <button type="button" class="btn icon-btn" id="browseTop" aria-label="一覧の先頭へ" title="一覧の先頭へ" hidden>
+          <svg class="icon-glyph" aria-hidden="true"><use href="#i-up"/></svg>
+        </button>
       </section>
 
       <section id="readerView" class="view" hidden>
@@ -117,9 +158,12 @@
             title="一覧へ"
             aria-label="一覧へ"
           >
-            <span class="icon-glyph" aria-hidden="true">←</span>
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-back"/></svg>
           </button>
-          <span class="reader-title" id="readerTitle"></span>
+          <div class="reader-title">
+            <span id="readerSeries" hidden></span>
+            <span id="readerTitle"></span>
+          </div>
           <button
             type="button"
             class="btn ghost reader-progress"
@@ -134,16 +178,28 @@
             id="btnReaderSettings"
             title="表示設定"
             aria-label="表示設定"
-          >表示設定</button>
+          ><svg class="icon-glyph" aria-hidden="true"><use href="#i-tune"/></svg><span>表示設定</span></button>
+          <p class="reader-truncate" id="readerTruncate" hidden></p>
         </div>
-        <p class="reader-truncate" id="readerTruncate" hidden></p>
+        <div id="readerSeek" class="reader-seek" role="group" aria-label="ページ送り" hidden>
+          <button type="button" id="seekPrev" class="btn ghost icon-btn" aria-label="前のページ" title="前のページ">
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-next"/></svg>
+          </button>
+          <input type="range" id="seekSlider" min="1" max="1" step="1" value="1" aria-label="ページを移動" />
+          <button type="button" id="seekNext" class="btn ghost icon-btn" aria-label="次のページ" title="次のページ">
+            <svg class="icon-glyph" aria-hidden="true"><use href="#i-next"/></svg>
+          </button>
+          <output id="seekPreview" for="seekSlider" hidden></output>
+        </div>
         <!--
           縦: 中身は通常フロー（window がスクロール）。
           横: この段が overflow-x のスクロール根。右開き（先頭が右、「おわり」は左）。
         -->
         <div class="reader-stage" id="readerStage">
           <div class="pages" id="pages"></div>
-          <p class="reader-end" id="readerEnd" hidden>おわり</p>
+          <div class="reader-end" id="readerEnd" hidden>
+            <button type="button" class="btn ghost" id="btnReaderFinish" aria-haspopup="dialog">おわり</button>
+          </div>
         </div>
         <dialog
           id="readerSettingsDialog"
@@ -161,7 +217,22 @@
                 aria-label="閉じる"
               >×</button>
             </div>
-            <fieldset>
+            <div class="quality-setting">
+              <label for="readerQuality">画質テンプレート</label>
+              <select id="readerQuality" aria-describedby="readerQualityHint">
+                <option value="">サーバー設定</option>
+              </select>
+              <p class="reader-settings-note" id="readerQualityHint"></p>
+              <p class="reader-settings-note" role="status" id="qualityStatus"></p>
+            </div>
+            <div class="spread-setting">
+              <label class="toggle" for="readerSpreads">
+                分割された見開きを自動で結合
+                <input type="checkbox" role="switch" id="readerSpreads" aria-describedby="spreadHint" checked />
+              </label>
+              <p class="reader-settings-note" id="spreadHint">左右の絵がつながる2ページを、元の画像を変えずに並べて表示します。</p>
+            </div>
+            <fieldset class="reader-settings-pair">
               <legend>読み方向</legend>
               <label
                 ><input type="radio" name="readerScrollAxis" value="vertical" />
@@ -172,7 +243,22 @@
                 横読み</label
               >
             </fieldset>
-            <fieldset>
+            <fieldset class="reader-settings-pair" id="readerHorizontalModeGroup">
+              <legend>横読みの操作</legend>
+              <label><input type="radio" name="readerHorizontalMode" value="scroll" />スクロール</label>
+              <label><input type="radio" name="readerHorizontalMode" value="paged" />ページ送り</label>
+            </fieldset>
+            <fieldset id="readerTapGroup">
+              <legend>ページ送りのタップ操作</legend>
+              <label><input type="radio" name="readerTapMode" value="standard" />標準</label>
+              <label><input type="radio" name="readerTapMode" value="right" />右手</label>
+              <label><input type="radio" name="readerTapMode" value="left" />左手</label>
+              <div class="tap-map" id="tapMap" aria-hidden="true">
+                <span>前へ</span><span>メニュー</span><span>次へ</span>
+              </div>
+              <p class="reader-settings-note" id="readerTapHint" aria-live="polite"></p>
+            </fieldset>
+            <fieldset class="reader-settings-pair" id="readerPageFitGroup">
               <legend>ページ合わせ</legend>
               <label
                 ><input type="radio" name="readerPageFit" value="width" />
@@ -193,9 +279,6 @@
                 ><input type="radio" name="readerDirection" value="ltr" />
                 左開き（次ページは右）</label
               >
-              <p class="reader-settings-note">
-                横読みのときに変更できます。
-              </p>
             </fieldset>
           </div>
         </dialog>
@@ -216,8 +299,10 @@
               >×</button>
             </div>
             <form id="readerPageJumpForm" class="reader-page-jump-form">
-              <label for="readerPageSlider">選択ページ</label>
-              <output id="readerPageJumpValue" for="readerPageSlider">0 / 0</output>
+              <div class="jump-selection">
+                <label for="readerPageSlider">選択ページ</label>
+                <output id="readerPageJumpValue" for="readerPageSlider">0 / 0</output>
+              </div>
               <input
                 id="readerPageSlider"
                 type="range"
@@ -242,7 +327,7 @@
                   aria-label="1ページ進める"
                 >＋1ページ</button>
               </div>
-              <p class="reader-page-jump-total" id="readerPageJumpTotal"></p>
+              <p class="sr-only" id="readerPageJumpTotal"></p>
               <details id="readerPageDirectEntry">
                 <summary>番号を直接入力</summary>
                 <div class="reader-page-direct-entry">
@@ -262,11 +347,22 @@
                 <button type="submit" class="btn primary">移動</button>
               </div>
             </form>
+            <div class="reader-volume-nav" id="readerVolumeNav" hidden>
+              <button type="button" class="btn" id="btnNextVolume" hidden></button>
+              <button type="button" class="btn" id="btnPrevVolume" hidden></button>
+              <p id="readerVolumeStatus" class="reader-settings-note" role="status"></p>
+            </div>
+            <div class="reader-finish-actions" id="readerFinishActions" hidden>
+              <button type="button" class="btn" id="btnReaderRestart">もう一度読む</button>
+              <button type="button" class="btn" id="btnReaderReturn">一覧に戻る</button>
+            </div>
           </div>
         </dialog>
       </section>
     </main>
 
+    <script src="/review/js/image-templates.js" defer></script>
+    <script src="/review/js/review-spreads.js" defer></script>
     <script src="/review/js/review-load-queue.js" defer></script>
     <script src="/review/js/review.js" defer></script>
   </body>

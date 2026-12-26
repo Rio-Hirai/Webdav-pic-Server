@@ -2,8 +2,8 @@
  * 作品プレビュー UI
  *
  * - /review/api/browse でフォルダ階層を辿る
- * - 画像は ROOT 相対の既存 URL を img で要求し、サーバー側 WebP 変換をそのまま使う
- * - 品質・サイズは ?q= を付けず DEFAULT_QUALITY / PHOTO_SIZE に統一する
+ * - 画像は ROOT 相対の既存 URL を取得し、サーバー側 WebP 変換をそのまま使う
+ * - 本文の画質テンプレートを選んだときだけ ?template= で上書き。未指定時はサーバー設定を使う
  * - 読み込み中は全画面オーバーレイ。空フォルダ / 失敗は #browseStatus
  * - リーダー画像は同時 6 枚まで（全ページ一斉 src はしない）
  * - 表紙 img は ?w=240（本文 PHOTO_SIZE より小さい変換）
@@ -23,10 +23,14 @@
     history.scrollRestoration = "manual";
   }
 
+  const STORAGE_QUALITY = "review.imageTemplate";
+  const STORAGE_SPREADS = "review.autoSpread";
   const STORAGE_THUMBS = "review.thumbs";
   const STORAGE_PROGRESS = "review.progress.";
   /** "vertical" | "horizontal"。未設定は縦（既存リーダーと互換） */
   const STORAGE_SCROLL_AXIS = "review.scrollAxis";
+  const STORAGE_HORIZONTAL_MODE = "review.horizontalMode";
+  const STORAGE_TAP_MODE = "review.tapMode";
   /** "width" | "height"。未設定は横幅（1ページが画面幅に収まる） */
   const STORAGE_PAGE_FIT = "review.pageFit";
   /** "rtl" | "ltr"。未設定・不正値は右開き。 */
@@ -37,10 +41,26 @@
 
   const els = {
     crumbs: document.getElementById("crumbs"),
+    browseTitle: document.getElementById("browseTitle"),
+    browseCount: document.getElementById("browseCount"),
+    browseTop: document.getElementById("browseTop"),
+    jumpToImages: document.getElementById("jumpToImages"),
+    pinFolder: document.getElementById("pinFolder"),
+    pins: document.getElementById("pins"),
+    pinList: document.getElementById("pinList"),
+    pinNotice: document.getElementById("pinNotice"),
+    recentPanel: document.getElementById("recentPanel"),
+    resumeRead: document.getElementById("resumeRead"),
     thumbsToggle: document.getElementById("thumbsToggle"),
     themeToggle: document.getElementById("themeToggle"),
     btnBack: document.getElementById("btnBack"),
     browseView: document.getElementById("browseView"),
+    recentReads: document.getElementById("recentReads"),
+    recentCount: document.getElementById("recentCount"),
+    recentList: document.getElementById("recentList"),
+    recentEnabled: document.getElementById("recentEnabled"),
+    recentClear: document.getElementById("recentClear"),
+    recentNotice: document.getElementById("recentNotice"),
     browseStatus: document.getElementById("browseStatus"),
     browseFilters: document.getElementById("browseFilters"),
     browseQuery: document.getElementById("browseQuery"),
@@ -49,10 +69,27 @@
     loadingOverlay: document.getElementById("loadingOverlay"),
     dirGrid: document.getElementById("dirGrid"),
     readerView: document.getElementById("readerView"),
+    readerSeek: document.getElementById("readerSeek"),
+    seekPrev: document.getElementById("seekPrev"),
+    seekNext: document.getElementById("seekNext"),
+    seekSlider: document.getElementById("seekSlider"),
+    seekPreview: document.getElementById("seekPreview"),
+    readerQuality: document.getElementById("readerQuality"),
+    qualityStatus: document.getElementById("qualityStatus"),
+    readerSpreads: document.getElementById("readerSpreads"),
+    readerQualityHint: document.getElementById("readerQualityHint"),
     readerBar: document.getElementById("readerBar"),
     readerTitle: document.getElementById("readerTitle"),
+    readerSeries: document.getElementById("readerSeries"),
     readerProgress: document.getElementById("readerProgress"),
     readerPageJumpDialog: document.getElementById("readerPageJumpDialog"),
+    readerPageJumpTitle: document.getElementById("readerPageJumpTitle"),
+    readerVolumeNav: document.getElementById("readerVolumeNav"),
+    readerVolumeStatus: document.getElementById("readerVolumeStatus"),
+    btnPrevVolume: document.getElementById("btnPrevVolume"),
+    btnNextVolume: document.getElementById("btnNextVolume"),
+    readerFinishActions: document.getElementById("readerFinishActions"),
+    btnReaderFinish: document.getElementById("btnReaderFinish"),
     btnCloseReaderPageJump: document.getElementById("btnCloseReaderPageJump"),
     readerPageJumpForm: document.getElementById("readerPageJumpForm"),
     readerPageSlider: document.getElementById("readerPageSlider"),
@@ -71,6 +108,8 @@
     readerSettingsDialog: document.getElementById("readerSettingsDialog"),
     btnCloseReaderSettings: document.getElementById("btnCloseReaderSettings"),
     readerDirectionGroup: document.getElementById("readerDirectionGroup"),
+    readerTapHint: document.getElementById("readerTapHint"),
+    tapMap: document.getElementById("tapMap"),
     topbar: document.getElementById("topbar"),
   };
 
@@ -79,21 +118,9 @@
   /** @type {IntersectionObserver | null} */
   let pageObserver = null;
   let lastVisibleIndex = 0;
-  /**
-   * リーダー突入時に履歴を replace した場合 true。
-   * このとき「一覧へ」は戻るスワイプと同じ history.back() で親一覧へ戻る。
-   */
-  let readerCanHistoryBack = false;
-
-  /** 一覧パス → scrollY。戻るスワイプで再現する */
-  const browseScrollByPath = new Map();
-  /** popstate（戻る/進む）の次の一覧表示では保存位置を復元する */
-  let restoreBrowseScrollOnNext = false;
-  /** 同一パス再描画（サムネ切替等）ではスクロールを維持する */
-  let keepBrowseScrollOnNext = false;
-  let browseScrollSaveRaf = 0;
-  /** フォルダ遷移開始〜描画完了まで、中間 scrollY で記憶を上書きしない */
-  let browseScrollSaveLocked = false;
+  /** パス・検索・並び順を含む一覧ハッシュ → scrollY */
+  const browseScrollByHash = new Map();
+  let renderedBrowseHash = null;
 
   /** 一覧の段階描画トークン（遷移で古い rAF チャンクを破棄） */
   let browseRenderToken = 0;
@@ -117,14 +144,17 @@
     "(max-width: 640px), (orientation: landscape) and (max-height: 600px)"
   );
   let readerTouch = null;
+  let horizontalMode = "scroll";
+  let tapMode = "standard";
+  let pageTurnAnimation = null;
   let lastReaderScrollAt = -Infinity;
   const RQ = typeof ReviewLoadQueue !== "undefined" ? ReviewLoadQueue : {};
   /** @type {AbortController | null} */
   let browseAbort = null;
-  /** @type {number} */
-  let resumeScrollTimer = 0;
   /** @type {unknown[]} */
   let readerImages = [];
+  const failedReaderPages = new Set();
+  const slotImages = new WeakMap();
   let readerRelPath = "";
   /** @type {number[]} 進行方向のサイズ（縦=高さ、横=幅）。未計測は estimated を使う */
   let pageAlongSizes = [];
@@ -142,13 +172,15 @@
               fn(slot, onSettled || function () {});
             },
             clear() {},
+            cancelWhere() {},
           };
         }
   )(PAGE_LOAD_CONCURRENCY, function (slot, done) {
-    loadPageSlot(slot, done);
+    return loadPageSlot(slot, done);
   });
   /** 進捗 localStorage。作品数が多いと無制限に増えるため件数上限付き。 */
   let progressStore = null;
+  let recentStore = null;
   try {
     if (RQ.createProgressStore) {
       progressStore = RQ.createProgressStore(window.localStorage, {
@@ -156,41 +188,15 @@
         maxEntries: PROGRESS_MAX_ENTRIES,
       });
     }
+    recentStore = RQ.createRecentStore?.(window.localStorage);
   } catch (_) {
     progressStore = null;
   }
 
-  /**
-   * 一覧のスクロール位置を現在パスに紐づけて記憶する。
-   * hash 変更後はブラウザが先に scrollY を動かすことがあるため、
-   * 遷移中は lock してクリック時点の値を守る。
-   */
-  function saveCurrentBrowseScroll(forceY) {
-    if (!els.browseView || els.browseView.hidden) return;
-    if (els.readerView && !els.readerView.hidden) return;
-    if (!current) return;
-    if (browseScrollSaveLocked && typeof forceY !== "number") return;
-    const key = current.path || "";
-    const y =
-      typeof forceY === "number" ? forceY : window.scrollY || 0;
-    // hash 遷移直後の 0 で、既に持っている有意な位置を消さない
-    if (
-      typeof forceY !== "number" &&
-      y === 0 &&
-      browseScrollByPath.has(key) &&
-      browseScrollByPath.get(key) > 0
-    ) {
-      return;
+  function saveCurrentBrowseScroll() {
+    if (renderedBrowseHash !== null) {
+      browseScrollByHash.set(renderedBrowseHash, window.scrollY);
     }
-    browseScrollByPath.set(key, y);
-  }
-
-  function scheduleSaveBrowseScroll() {
-    if (browseScrollSaveRaf) return;
-    browseScrollSaveRaf = requestAnimationFrame(() => {
-      browseScrollSaveRaf = 0;
-      saveCurrentBrowseScroll();
-    });
   }
 
   /** 一覧サムネイル（表紙変換）を使うか。既定オフ。 */
@@ -210,6 +216,14 @@
    */
   function isReaderHorizontal() {
     return document.body.classList.contains("is-reader-horizontal");
+  }
+
+  function isReaderPaged() {
+    return document.body.classList.contains("is-reader-paged");
+  }
+
+  function isReaderZoomed() {
+    return (window.visualViewport?.scale ?? 1) > 1.01;
   }
 
   function getStoredScrollAxis() {
@@ -252,6 +266,16 @@
     readerSettingsRadios("readerScrollAxis").forEach((input) => {
       input.checked = input.value === axis;
     });
+    readerSettingsRadios("readerHorizontalMode").forEach((input) => {
+      input.checked = input.value === horizontalMode;
+    });
+    readerSettingsRadios("readerTapMode").forEach((input) => {
+      input.checked = input.value === tapMode;
+    });
+    els.tapMap.dataset.layout = tapMode === "standard" ? direction : tapMode;
+    els.readerTapHint.textContent = tapMode === "standard"
+      ? `${direction === "rtl" ? "左" : "右"}側をタップすると次のページへ進みます。中央でメニューを開閉します。`
+      : `画面の${tapMode === "right" ? "右" : "左"}側で上をタップすると前へ、下で次へ進みます。中央でメニューを開閉します。`;
     readerSettingsRadios("readerPageFit").forEach((input) => {
       input.checked = input.value === fit;
     });
@@ -270,11 +294,14 @@
   function applyScrollAxisClass(axis) {
     const horizontal = axis === "horizontal";
     document.body.classList.toggle("is-reader-horizontal", horizontal);
+    document.body.classList.toggle("is-reader-paged", horizontal && horizontalMode === "paged");
+    cancelSeek();
     syncReaderSettingsControls();
   }
 
   function applyReaderDirectionClass(direction) {
     document.body.classList.toggle("is-reader-ltr", direction === "ltr");
+    cancelSeek();
     syncReaderSettingsControls();
   }
 
@@ -286,7 +313,7 @@
   }
 
   function isReaderCompactHorizontalWidth() {
-    return isReaderHorizontal() && !isReaderFitHeight() &&
+    return isReaderHorizontal() && !isReaderPaged() && !isReaderFitHeight() &&
       window.matchMedia("(orientation: landscape) and (max-height: 600px)").matches;
   }
 
@@ -314,10 +341,10 @@
    * @param {"width"|"height"} fit
    */
   function applyPageFitClass(fit) {
-    const height = fit === "height";
+    // ページ送りは常に1枚全体を表示し、スクロール時の合わせ方は保持する。
+    const height = !isReaderPaged() && fit === "height";
     document.body.classList.toggle("is-reader-fit-height", height);
-    const bar = (els.readerBar && els.readerBar.offsetHeight) || 0;
-    const viewH = Math.max(120, readerViewportHeight() - bar);
+    const viewH = Math.max(120, readerViewportHeight());
     document.body.style.setProperty("--reader-fit-height", `${viewH}px`);
     syncReaderSettingsControls();
   }
@@ -333,11 +360,7 @@
       document.documentElement.removeAttribute("data-theme");
     }
     if (els.themeToggle) {
-      // ダーク中は太陽（ライトへ）、ライト中は月（ダークへ）
-      const glyph = els.themeToggle.querySelector(".icon-glyph");
-      const icon = theme === "dark" ? "☀️" : "🌙";
-      if (glyph) glyph.textContent = icon;
-      else els.themeToggle.textContent = icon;
+      els.themeToggle.querySelector("use").setAttribute("href", theme === "dark" ? "#i-sun" : "#i-moon");
       els.themeToggle.title =
         theme === "dark" ? "ライトモード" : "ダークモード";
       els.themeToggle.setAttribute(
@@ -356,7 +379,7 @@
   }
 
   function toggleTheme() {
-    const next = getStoredTheme() === "dark" ? "light" : "dark";
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     try {
       localStorage.setItem(STORAGE_THEME, next);
     } catch (_) {
@@ -404,9 +427,12 @@
     const url = location.pathname + location.search + hash;
     if (location.hash === hash && !opts?.replace) return;
     if (opts && opts.replace) {
-      history.replaceState(null, "", url);
+      history.replaceState(history.state, "", url);
     } else if (location.hash !== hash) {
-      history.pushState(null, "", url);
+      history.pushState({
+        reviewEntry: true,
+        reviewFromBrowse: renderedBrowseHash !== null,
+      }, "", url);
     }
   }
 
@@ -431,13 +457,11 @@
 
   /**
    * リーダー終了（「一覧へ」・Esc・下スワイプ共通）。
-   * フォルダから自動突入したときは history.back() で戻るスワイプと同じ動作にする。
+   * 一覧から開いたときは検索や並び順を含む元の履歴項目へ戻る。
    */
   function closeReaderToList() {
     if (els.readerView.hidden) return;
-    if (readerCanHistoryBack) {
-      readerCanHistoryBack = false;
-      restoreBrowseScrollOnNext = true;
+    if (history.state?.reviewFromBrowse) {
       history.back();
       return;
     }
@@ -449,11 +473,173 @@
   }
 
   function resetReaderTouch() {
+    if (readerTouch?.turning) els.pages.style.removeProperty("translate");
     if (readerTouch?.dragging) {
       els.readerStage.classList.remove("is-swipe-dragging");
       els.readerStage.style.removeProperty("translate");
     }
     readerTouch = null;
+  }
+
+  // 元ファイルのページ番号はそのまま。見開きの後半を指定したときも前半の枠を使う。
+  function readerFigure(index) {
+    return els.pages.querySelector(`.page[data-index="${index}"]`);
+  }
+
+  function spreadStart(index) {
+    return readerFigure(index)?.hidden ? index - 1 : index;
+  }
+
+  function spreadEnd(index) {
+    return readerFigure(index)?.dataset.spread ? index + 1 : index;
+  }
+
+  function pageRangeLabel(index) {
+    const end = spreadEnd(index);
+    return end === index ? String(index + 1) : `${index + 1}–${end + 1}`;
+  }
+
+  function adjacentPage(delta) {
+    return delta > 0 ? spreadEnd(lastVisibleIndex) + 1 : spreadStart(lastVisibleIndex - 1);
+  }
+
+  // DOM上の2枚を同じ枠へ移す。2枚目の読込先は元のslotのままなので、
+  // 画質変更・再試行・仮想化のために画像を複製する必要はない。
+  function joinSpread(first) {
+    const second = first?.nextElementSibling;
+    if (!els.readerSpreads.checked || !window.ReviewSpreads || !first?.matches(".page") ||
+        !second?.matches(".page") || first.hidden || second.hidden ||
+        first.dataset.spread || second.dataset.spread) return false;
+    const a = first.querySelector(".page-slot");
+    const b = second.querySelector(".page-slot");
+    if (a.dataset.quality !== els.readerQuality.value || b.dataset.quality !== els.readerQuality.value ||
+        a.classList.contains("error") || b.classList.contains("error")) return false;
+    const x = slotImages.get(a);
+    const y = slotImages.get(b);
+    if (!x || !y) return false;
+    const index = Number(first.dataset.index);
+    const order = window.ReviewSpreads.detect(x, y, readerImages[index].name, readerImages[index + 1].name);
+    if (!order) return false;
+    const anchor = captureReaderAnchor();
+    const sheet = document.createElement("div");
+    sheet.className = "spread-sheet";
+    sheet.dir = order;
+    const firstRatio = x.naturalWidth / x.naturalHeight;
+    const ratio = firstRatio + y.naturalWidth / y.naturalHeight;
+    first.style.setProperty("--spread-ratio", String(ratio));
+    sheet.style.setProperty("--first-width", `${100 * firstRatio / ratio}%`);
+    sheet.append(x, y);
+    a.appendChild(sheet);
+    first.dataset.spread = order;
+    second.hidden = true;
+    if (lastVisibleIndex === index + 1) {
+      lastVisibleIndex = index;
+      anchor.element = first;
+      saveProgress(readerRelPath, index);
+    }
+    if (lastVisibleIndex === index) {
+      // 2枚目の到着が遅く、既に1枚目の下までスクロールしていた場合に読み飛ばさない。
+      if (!isReaderHorizontal() && anchor.edge <= -pageAlongSize(first)) anchor.edge = 0;
+      recentDirty = true;
+      updateProgressLabel(index, readerImages.length);
+    }
+    refreshReaderEndSize();
+    restoreReaderAnchor(anchor);
+    return true;
+  }
+
+  function separateSpread(first) {
+    if (!first?.dataset.spread) return;
+    const second = first.nextElementSibling;
+    const sheet = first.querySelector(".spread-sheet");
+    const anchor = captureReaderAnchor();
+    first.querySelector(".page-slot").appendChild(sheet.firstElementChild);
+    second.querySelector(".page-slot").appendChild(sheet.lastElementChild);
+    sheet.remove();
+    second.hidden = false;
+    first.style.removeProperty("--spread-ratio");
+    delete first.dataset.spread;
+    if (Number(first.dataset.index) === lastVisibleIndex) {
+      recentDirty = true;
+      updateProgressLabel(lastVisibleIndex, readerImages.length);
+    }
+    refreshReaderEndSize();
+    restoreReaderAnchor(anchor);
+  }
+
+  function checkAdjacentSpreads(figure) {
+    if (els.readerSpreads.checked && !figure.hidden && !figure.dataset.spread) {
+      if (!joinSpread(figure.previousElementSibling)) joinSpread(figure);
+    }
+  }
+
+  try {
+    els.readerSpreads.checked = localStorage.getItem(STORAGE_SPREADS) !== "0";
+  } catch (_) { /* ブラウザの初期値を使う。 */ }
+  els.readerSpreads.addEventListener("change", () => {
+    const enabled = els.readerSpreads.checked;
+    try {
+      localStorage.setItem(STORAGE_SPREADS, enabled ? "1" : "0");
+    } catch (_) { /* 保存できない場合もこのタブには適用する。 */ }
+    if (enabled) {
+      els.pages.querySelectorAll(".page").forEach(joinSpread);
+      enqueuePrefetchAround(lastVisibleIndex);
+    } else {
+      els.pages.querySelectorAll(".page[data-spread]").forEach(separateSpread);
+    }
+  });
+
+  // 右開きは左端タップ・右スワイプで次へ。左開きは逆。
+  function pageDeltaForSide(side) {
+    return isReaderLtr() ? side : -side;
+  }
+
+  function canTurnPage(delta) {
+    const next = adjacentPage(delta);
+    return next >= 0 && next < readerImages.length;
+  }
+
+  function turnReaderPage(delta, dragX = 0) {
+    let offset = dragX;
+    if (delta && canTurnPage(delta)) {
+      offset += pageDeltaForSide(delta) * els.readerStage.clientWidth;
+      goToReaderIndex(adjacentPage(delta));
+    }
+    // 先に読み位置を確定し、指を離した位置から残りの距離だけ動かす。
+    if (offset && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      pageTurnAnimation = els.pages.animate(
+        [{ translate: `${offset}px 0` }, { translate: "0px 0" }],
+        { duration: 180, easing: "ease-out" }
+      );
+    }
+  }
+
+  function turnByGesture(delta, dragX = 0) {
+    if (delta > 0 && !canTurnPage(delta) && !current?.imageTruncated) {
+      openReaderPageJump(true);
+      return;
+    }
+    turnReaderPage(delta, dragX);
+  }
+
+  function handleReaderTap(clientX, clientY) {
+    if (isReaderPaged()) {
+      if (isReaderZoomed()) return;
+      const bounds = els.readerStage.getBoundingClientRect();
+      const x = (clientX - bounds.left) / bounds.width;
+      // 片手操作では親指側の下60%を「次」にする。スワイプとキーは開き方向のまま。
+      let delta = 0;
+      if (tapMode === "standard") {
+        if (x < 1 / 3 || x > 2 / 3) delta = pageDeltaForSide(x < 0.5 ? -1 : 1);
+      } else if (tapMode === "right" ? x >= 0.6 : x <= 0.4) {
+        delta = clientY - bounds.top < bounds.height * 0.4 ? -1 : 1;
+      }
+      if (delta) {
+        turnByGesture(delta);
+        return;
+      }
+    }
+    toggleReaderBar();
   }
 
   function canSwipeCloseReader(gesture) {
@@ -464,8 +650,7 @@
       // 縦読みでは先頭へ戻るスクロールを優先する。
       return false;
     }
-    return readerMobileLayout.matches &&
-      (window.visualViewport?.scale ?? 1) <= 1.01;
+    return readerMobileLayout.matches && !isReaderZoomed();
   }
 
   function startReaderTouch(ev) {
@@ -474,8 +659,8 @@
       ev.touches.length !== 1 ||
       els.readerView.hidden ||
       !els.loadingOverlay.hidden ||
-      !els.pages.contains(ev.target) ||
-      !ev.target.matches(".page-slot.is-loaded img")
+      !els.readerStage.contains(ev.target) ||
+      ev.target.closest("button, a, input")
     ) return;
 
     const touch = ev.touches[0];
@@ -486,8 +671,10 @@
       y: touch.clientY,
       scrollAlong: getReaderScrollAlong(),
       startAt,
-      canTap: startAt - lastReaderScrollAt >= READER_TAP_SCROLL_PAUSE,
-      canSwipe: canSwipeCloseReader(),
+      canTap: isReaderPaged() || startAt - lastReaderScrollAt >= READER_TAP_SCROLL_PAUSE,
+      canTurn: isReaderPaged() && !isReaderZoomed(),
+      canSwipe: ev.target.matches(".page-slot.is-loaded img") && canSwipeCloseReader(),
+      turning: false,
       dragging: false,
     };
   }
@@ -502,7 +689,17 @@
     }
     const dx = Math.abs(touch.clientX - gesture.x);
     const dy = touch.clientY - gesture.y;
-    if (!gesture.dragging && Math.max(dx, Math.abs(dy)) < READER_TOUCH_MOVE_DISTANCE) return;
+    if (!gesture.dragging && !gesture.turning && Math.max(dx, Math.abs(dy)) < READER_TOUCH_MOVE_DISTANCE) return;
+    if (gesture.turning || (gesture.canTurn && !gesture.dragging && dx > Math.abs(dy))) {
+      if (ev.cancelable) ev.preventDefault();
+      if (!gesture.turning) pageTurnAnimation?.cancel();
+      gesture.turning = true;
+      const shift = touch.clientX - gesture.x;
+      // 先頭・末尾の外側は少しだけ動かし、離すと元に戻す。
+      gesture.dragX = canTurnPage(pageDeltaForSide(-Math.sign(shift))) ? shift : shift * 0.15;
+      els.pages.style.translate = `${gesture.dragX}px 0`;
+      return;
+    }
     if (!gesture.canSwipe || (!ev.cancelable && !isReaderHorizontal()) || !canSwipeCloseReader(gesture)) {
       resetReaderTouch();
       return;
@@ -515,7 +712,7 @@
       gesture.dragging = true;
       els.readerStage.classList.add("is-swipe-dragging");
     }
-    // 横読みは touch-action: pan-x なので、キャンセル不可の縦移動にも追従できる。
+    // 横読みではキャンセル不可の縦移動にも追従できる。
     if (ev.cancelable) ev.preventDefault();
     const offset = Math.min(160, Math.max(0, dy * 0.75));
     els.readerStage.style.translate = `0 ${offset}px`;
@@ -529,6 +726,14 @@
     if (ev.touches.length || touch.identifier !== gesture.id) return;
     const dx = Math.abs(touch.clientX - gesture.x);
     const dy = touch.clientY - gesture.y;
+    if (gesture.turning) {
+      if (ev.cancelable) ev.preventDefault();
+      const shift = touch.clientX - gesture.x;
+      const delta = pageDeltaForSide(-Math.sign(shift));
+      const threshold = Math.min(64, els.readerStage.clientWidth * 0.15);
+      turnByGesture(dx >= threshold && dx > Math.abs(dy) ? delta : 0, gesture.dragX);
+      return;
+    }
     if (gesture.dragging) {
       if (dy >= READER_SWIPE_CLOSE_DISTANCE && dy > dx * READER_SWIPE_VERTICAL_RATIO &&
           canSwipeCloseReader(gesture)) {
@@ -545,7 +750,7 @@
     ) {
       // メニュー表示後、同じ位置のボタンに合成 click が届くのを防ぐ。
       if (ev.cancelable) ev.preventDefault();
-      toggleReaderBar();
+      handleReaderTap(touch.clientX, touch.clientY);
     }
   }
 
@@ -559,19 +764,16 @@
 
   function renderCrumbs(relPath) {
     const parts = relPath ? relPath.split("/").filter(Boolean) : [];
-    const nodes = [];
-    nodes.push(
-      `<a href="${escapeHtml(browseHash(""))}" data-path="">ルート</a>`
-    );
+    els.crumbs.hidden = !parts.length;
+    const nodes = [`<a href="${escapeHtml(browseHash(""))}" data-path="">本棚</a>`];
     let acc = "";
     for (const part of parts) {
       acc = acc ? `${acc}/${part}` : part;
-      const qs = browseHash(acc);
-      nodes.push(
-        `<span class="sep">/</span><a href="${escapeHtml(qs)}" data-path="${escapeHtml(acc)}">${escapeHtml(part)}</a>`
-      );
+      const here = acc === relPath ? ' aria-current="page"' : "";
+      nodes.push(`${icon("next")}<a href="${escapeHtml(browseHash(acc))}" data-path="${escapeHtml(acc)}"${here}>${escapeHtml(part)}</a>`);
     }
     els.crumbs.innerHTML = nodes.join("");
+    els.crumbs.scrollLeft = els.crumbs.scrollWidth;
   }
 
   /**
@@ -586,19 +788,23 @@
     el.setAttribute("aria-hidden", visible ? "false" : "true");
   }
 
-  function fetchBrowse(relPath, { mode, query, sort }) {
+  function fetchBrowse(relPath, route) {
     if (browseAbort) browseAbort.abort();
     browseAbort = new AbortController();
+    return requestBrowse(relPath, route, browseAbort.signal);
+  }
+
+  function requestBrowse(relPath, { mode, query, sort }, signal) {
     const qs = new URLSearchParams({ path: relPath || "" });
     if (mode === "browse") {
       if (query) qs.set("q", query);
       qs.set("sort", sort);
     }
     // サーバー側の表紙探索も thumbs 連動（オフ時は子 readdir を省略）
-    if (thumbsEnabled()) qs.set("thumbs", "1");
+    if (mode === "browse" && thumbsEnabled()) qs.set("thumbs", "1");
     return fetch(`/review/api/browse?${qs.toString()}`, {
       headers: { Accept: "application/json" },
-      signal: browseAbort.signal,
+      signal,
     }).then(async (res) => {
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -614,6 +820,7 @@
     document.body.classList.remove(
       "is-reading",
       "is-reader-horizontal",
+      "is-reader-paged",
       "is-reader-fit-height",
       "is-reader-ltr"
     );
@@ -625,41 +832,21 @@
     els.readerView.hidden = false;
     els.readerBar.hidden = false;
     document.body.classList.add("is-reading");
+    try {
+      horizontalMode = localStorage.getItem(STORAGE_HORIZONTAL_MODE) === "paged" ? "paged" : "scroll";
+      const savedTapMode = localStorage.getItem(STORAGE_TAP_MODE);
+      tapMode = ["left", "right"].includes(savedTapMode) ? savedTapMode : "standard";
+    } catch (_) {
+      /* 保存できない環境でも現在の選択を使う。 */
+    }
     applyScrollAxisClass(getStoredScrollAxis());
     applyPageFitClass(getStoredPageFit());
     applyReaderDirectionClass(getStoredReadingDirection());
   }
 
-  /**
-   * 一覧表示時のスクロール制御。
-   * - 前進: 先頭へ
-   * - 戻るスワイプ / 明示 restore: 保存位置へ
-   * - 同一パス再描画: 位置維持
-   */
-  function resetBrowseScroll() {
-    window.scrollTo({ top: 0, left: 0, behavior: "auto" });
-  }
-
-  function applyBrowseScroll(pathKey) {
-    const key = pathKey || "";
-    browseScrollSaveLocked = false;
-    if (restoreBrowseScrollOnNext) {
-      const y = browseScrollByPath.has(key) ? browseScrollByPath.get(key) : 0;
-      restoreBrowseScrollOnNext = false;
-      keepBrowseScrollOnNext = false;
-      const apply = () => window.scrollTo({ top: y, left: 0, behavior: "auto" });
-      apply();
-      requestAnimationFrame(() => {
-        apply();
-        requestAnimationFrame(apply);
-      });
-      return;
-    }
-    if (keepBrowseScrollOnNext) {
-      keepBrowseScrollOnNext = false;
-      return;
-    }
-    resetBrowseScroll();
+  function applyBrowseScroll(y) {
+    window.scrollTo({ top: y, left: 0, behavior: "auto" });
+    return window.scrollY;
   }
 
   /**
@@ -673,43 +860,33 @@
     }
   }
 
-  /**
-   * フォルダ 1 件分の HTML（カード or テキスト行）。
-   * @param {object} d
-   * @param {boolean} showThumbs
-   * @returns {string}
-   */
-  function dirEntryHtml(d, showThumbs) {
-    const badge = d.readable
-      ? `<span class="badge">読める</span>`
-      : d.imageCount
-        ? `<span class="badge muted">${d.imageCount}枚</span>`
-        : "";
-    const href = escapeHtml(browseHash(d.path));
+  function icon(name) {
+    return `<svg class="icon-glyph" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  }
+
+  const dateFormatter = new Intl.DateTimeFormat("ja-JP", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  });
+
+  function dirEntryHtml(d, showThumbs, returnPath) {
+    const badge = d.readable || d.imageCount
+      ? `<span class="badge">${d.imageCount ? `${Number(d.imageCount)}枚` : "読める"}</span>` : "";
+    const link = `href="${escapeHtml(browseHash(d.path))}" data-path="${escapeHtml(d.path)}"`
+      + (d.path === returnPath ? " data-returned" : "");
     const modified = Number.isFinite(d.mtimeMs)
-      ? `<span class="list-meta modified-date">更新: ${escapeHtml(new Date(d.mtimeMs).toLocaleString("ja-JP"))}</span>`
-      : "";
+      ? `<span class="list-meta modified-date">更新 ${dateFormatter.format(d.mtimeMs)}</span>` : "";
+    const title = `<span class="card-title">${escapeHtml(d.name)}</span>`;
     if (showThumbs) {
-      const cover = d.coverUrl
-        ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withCoverSize(d.coverUrl))}" alt="" />`
-        : `<div class="cover placeholder" aria-hidden="true"></div>`;
-      return `
-          <a class="card" href="${href}" data-path="${escapeHtml(d.path)}">
-            ${cover}
-            <div class="card-body">
-              <div class="card-title">${escapeHtml(d.name)}</div>
-              ${modified}
-              ${badge}
-            </div>
-          </a>`;
+      const image = d.coverUrl
+        ? `<img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withCoverSize(d.coverUrl))}" alt="" />` : "";
+      return `<a class="card" ${link} title="${escapeHtml(d.name)}">
+        <span class="cover-frame"><span class="no-cover">表紙なし</span>${image}${badge}</span>
+        <span class="card-body">${title}${modified}</span>
+      </a>`;
     }
-    // テキスト行のみ。img を置かないので WebP 変換リクエストが発生しない
-    return `
-          <a class="list-row" href="${href}" data-path="${escapeHtml(d.path)}">
-            <div class="card-title">${escapeHtml(d.name)}</div>
-            ${modified}
-            ${badge || `<span class="list-meta folder-kind">フォルダ</span>`}
-          </a>`;
+    return `<a class="list-row" ${link}>
+      ${title}${modified}${badge}
+    </a>`;
   }
 
   /**
@@ -725,7 +902,7 @@
     if (notice) {
       parts.push(`<p class="more-hint">${escapeHtml(notice)}</p>`);
     }
-    if (data.images.length && (data.dirCount ?? data.dirs.length)) {
+    if (data.images.length && (!data.path || (data.dirCount ?? data.dirs.length))) {
       parts.push(`
         <button type="button" class="read-inline" data-read-path="${escapeHtml(data.path || "")}">
           直下の画像 ${data.images.length} 枚を読む
@@ -735,7 +912,7 @@
       data.images.slice(0, 48).forEach((img, i) => {
         parts.push(`
           <button type="button" class="card image-card" data-read-path="${escapeHtml(data.path || "")}" data-read-index="${i}">
-            <img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withCoverSize(img.url))}" alt="${escapeHtml(img.name)}" />
+            <span class="cover-frame"><span class="no-cover">画像なし</span><img class="cover" loading="lazy" decoding="async" src="${escapeHtml(withCoverSize(img.url))}" alt="" /></span>
             <div class="card-body">
               <div class="card-title">${escapeHtml(img.name)}</div>
             </div>
@@ -765,21 +942,197 @@
     });
   }
 
+  // スクロール中に履歴全体を書き直さず、開いたときと離れるときに保存する。
+  let recentDirty = false;
+  function flushRecentRead() {
+    if (!recentDirty || !recentStore || !readerImages.length) return;
+    recentDirty = false;
+    try {
+      recentStore.record(readerRelPath, spreadEnd(lastVisibleIndex), readerImages.length);
+    } catch (_) {
+      /* ストレージが使えなくても読書は継続する。 */
+    }
+  }
+
+  function renderRecentReads(change) {
+    if (!recentStore) return;
+    els.resumeRead.hidden = true;
+    let enabled;
+    try {
+      enabled = recentStore.enabled();
+      if (change) change();
+      const rows = recentStore.read();
+      els.recentEnabled.checked = recentStore.enabled();
+      els.recentCount.textContent = `${rows.length}件${els.recentEnabled.checked ? "" : " · 記録停止中"}`;
+      els.recentClear.hidden = !rows.length;
+      els.recentList.replaceChildren();
+      // 閉じた履歴から作品名を露出させず、直近の読みかけの作品を1回で再開する。
+      const latest = rows[0];
+      if (els.recentEnabled.checked && latest && (!latest.total || latest.index + 1 < latest.total)) {
+        els.resumeRead.hidden = false;
+        els.resumeRead.href = RQ.buildReviewHash("read", latest.path, latest.index);
+        els.resumeRead.title = `最後に読んだ作品を${latest.index + 1}ページ目から再開`;
+        els.resumeRead.onclick = event => openRecent(event, latest);
+      }
+      for (const row of rows) {
+        const label = row.path.split("/").slice(-2).join(" / ") || "ルート";
+        const li = document.createElement("li");
+        const link = document.createElement("a");
+        link.href = RQ.buildReviewHash("read", row.path, row.index);
+        link.textContent = label;
+        link.title = row.path;
+        const info = document.createElement("small");
+        const progress = row.total ? `${row.index + 1} / ${row.total} ページ` : `${row.index + 1} ページ目`;
+        info.textContent = row.time
+          ? progress + "　" + new Date(row.time).toLocaleString("ja-JP", { dateStyle: "short", timeStyle: "short" })
+          : progress;
+        link.appendChild(info);
+        if (Number.isSafeInteger(row.total) && row.total > 0) {
+          const meter = document.createElement("progress");
+          meter.setAttribute("aria-hidden", "true");
+          meter.max = row.total;
+          meter.value = row.index + 1;
+          link.appendChild(meter);
+        }
+        link.addEventListener("click", event => openRecent(event, row));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "btn ghost";
+        remove.textContent = "削除";
+        remove.setAttribute("aria-label", `${label}を履歴から削除`);
+        remove.onclick = () => renderRecentReads(() => recentStore.remove(row.path));
+        li.append(link, remove);
+        els.recentList.appendChild(li);
+      }
+    } catch (_) {
+      els.recentNotice.textContent = "このブラウザで履歴を保存できませんでした。";
+      els.recentEnabled.checked = !!enabled;
+    }
+  }
+
+  function openRecent(event, row) {
+    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigate("read", row.path, { pageIndex: row.index });
+  }
+
+  els.recentEnabled.addEventListener("change", () => {
+    renderRecentReads(() => recentStore.setEnabled(els.recentEnabled.checked));
+  });
+  els.recentClear.addEventListener("click", () => {
+    if (window.confirm("最近読んだ作品の履歴をすべて削除しますか？ 読書位置は残ります。")) {
+      renderRecentReads(() => recentStore.clear());
+    }
+  });
+  window.addEventListener("pagehide", flushRecentRead);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flushRecentRead();
+  });
+
+  // ピン留めは操作したブラウザだけに保存。フォルダ名は外部入力なので DOM の textContent へ渡す。
+  const pinKey = "review.pinnedFolders";
+  function readPins() {
+    try {
+      const list = JSON.parse(localStorage.getItem(pinKey) || "[]");
+      if (Array.isArray(list)) return [...new Set(list.filter(p => typeof p === "string" && p))];
+    } catch (_) { /* 保存先が使えなくても閲覧できるようにする。 */ }
+    return [];
+  }
+
+  function renderPins(path, query) {
+    const pins = readPins();
+    const pinned = pins.includes(path);
+    els.pinFolder.hidden = !path;
+    els.pinFolder.title = pinned ? "ピン留めを解除" : "このブラウザの本棚にピン留め";
+    els.pinFolder.setAttribute("aria-pressed", String(pinned));
+    els.pins.hidden = !!path || !!query || !pins.length;
+    els.pinList.replaceChildren();
+    if (els.pins.hidden) return;
+    for (const pin of pins) {
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = browseHash(pin);
+      link.dataset.path = pin;
+      link.title = pin;
+      link.textContent = pin.split("/").slice(-2).join(" / ");
+      const remove = document.createElement("button");
+      remove.className = "btn ghost icon-btn";
+      remove.type = "button";
+      remove.title = "ピン留めを解除";
+      remove.setAttribute("aria-label", `${link.textContent}のピン留めを解除`);
+      remove.innerHTML = icon("close");
+      remove.onclick = () => changePin(pin, false);
+      item.append(link, remove);
+      els.pinList.append(item);
+    }
+  }
+
+  let noticeTimeout;
+  function changePin(path, add) {
+    const pins = readPins().filter(item => item !== path);
+    if (add) pins.unshift(path);
+    try {
+      localStorage.setItem(pinKey, JSON.stringify(pins));
+      renderPins(current.path, parseHash().query);
+      els.pinNotice.textContent = add ? "本棚にピン留めしました。" : "ピン留めを解除しました。";
+    } catch (_) {
+      els.pinNotice.textContent = "このブラウザにピン留めを保存できませんでした。";
+    }
+    clearTimeout(noticeTimeout);
+    noticeTimeout = setTimeout(() => { els.pinNotice.textContent = ""; }, 3000);
+  }
+
+  els.pinFolder.addEventListener("click", () => {
+    if (current?.path) changePin(current.path, els.pinFolder.getAttribute("aria-pressed") !== "true");
+  });
+  els.pinList.addEventListener("click", onBrowseLinkClick);
+  els.recentReads.addEventListener("toggle", () => {
+    els.recentPanel.hidden = els.recentReads.hidden || !els.recentReads.open;
+    if (!els.recentPanel.hidden) applyBrowseScroll(0);
+  });
+
+  function showLocation(path, query, count) {
+    renderCrumbs(path);
+    els.browseTitle.textContent = path.split("/").pop() || "本棚";
+    els.browseCount.textContent = count == null ? "" : `${count.toLocaleString("ja-JP")}件`;
+    els.pinNotice.textContent = "";
+    els.jumpToImages.hidden = true;
+    els.resumeRead.hidden = true;
+    els.recentReads.hidden = !!path || !!query || !recentStore || count == null;
+    els.recentPanel.hidden = els.recentReads.hidden || !els.recentReads.open;
+    if (!els.recentReads.hidden) renderRecentReads();
+    if (count == null) {
+      els.pinFolder.hidden = els.pins.hidden = true;
+    } else {
+      renderPins(path, query);
+    }
+  }
+
+  // 混在フォルダでは、大量の子フォルダをスクロールせずに直下の画像を開ける。
+  els.jumpToImages.addEventListener("click", () => {
+    if (current?.images.length) navigate("read", current.path);
+  });
+  // 読み込めない表紙でもフォルダ名と案内を残す。
+  els.dirGrid.addEventListener("error", (event) => {
+    if (event.target.matches(".cover-frame img")) event.target.remove();
+  }, true);
+
   /**
    * 一覧を先頭即時＋ rAF チャンクで描画する。
-   * 大量フォルダでも先頭が見えた時点で操作可能にし、完了後にスクロール復元を再適用する。
+   * 大量フォルダでも先頭が見えた時点で操作できるようにする。
    */
-  function renderBrowse(data) {
+  function renderBrowse(data, hash, restoreY) {
     cancelBrowseChunkRender();
     const token = browseRenderToken;
 
     current = data;
-    renderCrumbs(data.path || "");
+    renderedBrowseHash = hash;
+    if (!history.state?.reviewEntry) {
+      history.replaceState({ ...history.state, reviewEntry: true }, "");
+    }
     els.btnBack.hidden = !data.path;
     els.btnBack.onclick = () => {
-      // 戻るスワイプと同じく履歴を戻し、親のスクロール位置を再現する
-      restoreBrowseScrollOnNext = true;
-      if (window.history.length > 1) {
+      if (history.state?.reviewFromBrowse) {
         history.back();
         return;
       }
@@ -788,6 +1141,11 @@
 
     const query = parseHash().query;
     const matched = data.matchedDirCount ?? data.dirs.length;
+    showLocation(data.path || "", query, matched);
+    if (data.images.length && data.dirs.length > 8) {
+      els.jumpToImages.hidden = false;
+      els.jumpToImages.textContent = `このフォルダの画像を読む（${data.images.length}枚）`;
+    }
     const messages = [];
     if (query && !matched) messages.push("一致するフォルダがありません。");
     else if (query) messages.push(`${matched} 件のフォルダが一致しました。`);
@@ -799,7 +1157,7 @@
       if (!messages.length) els.browseStatus.textContent = "このフォルダは空です。";
       els.dirGrid.innerHTML = "";
       els.dirGrid.className = "grid";
-      applyBrowseScroll(data.path || "");
+      applyBrowseScroll(0);
       return;
     }
 
@@ -807,27 +1165,25 @@
     els.dirGrid.className = showThumbs ? "grid" : "list";
 
     const dirs = data.dirs;
-    const pathKey = data.path || "";
-    // 戻る復元フラグは先頭描画前に一度だけ消費する（チャンク完了時は保存 Y を再適用）
-    const needRestoreAfterChunks = restoreBrowseScrollOnNext;
-    const restoreY = needRestoreAfterChunks
-      ? browseScrollByPath.has(pathKey)
-        ? browseScrollByPath.get(pathKey)
-        : 0
-      : 0;
-    const keepScroll = keepBrowseScrollOnNext;
-
+    const returnPath = history.state?.reviewReturnPath;
+    function finishList() {
+      bindBrowseActions();
+      if (returnPath && history.state.reviewReturnFocus && document.activeElement === document.body) {
+        els.dirGrid.querySelector("[data-returned]")?.focus({ preventScroll: true });
+      }
+    }
     const firstEnd = Math.min(BROWSE_CHUNK_FIRST, dirs.length);
     const firstHtml = [];
     for (let i = 0; i < firstEnd; i++) {
-      firstHtml.push(dirEntryHtml(dirs[i], showThumbs));
+      firstHtml.push(dirEntryHtml(dirs[i], showThumbs, returnPath));
     }
     const tailReady = firstEnd >= dirs.length;
     els.dirGrid.innerHTML =
       firstHtml.join("") + (tailReady ? browseTailHtml(data, showThumbs) : "");
-    if (tailReady) bindBrowseActions();
+    if (tailReady) finishList();
 
-    applyBrowseScroll(pathKey);
+    let appliedY = applyBrowseScroll(restoreY);
+    let restorePending = appliedY < restoreY;
 
     if (firstEnd >= dirs.length) return;
 
@@ -836,44 +1192,34 @@
     function appendChunk() {
       if (token !== browseRenderToken) return;
       browseChunkRaf = 0;
+      // 保存位置へ届くまで補う。途中でスクロールされたら残りの復元を取り消す。
+      restorePending = restorePending && window.scrollY === appliedY;
       const end = Math.min(offset + BROWSE_CHUNK_STEP, dirs.length);
       const chunk = [];
       for (let i = offset; i < end; i++) {
-        chunk.push(dirEntryHtml(dirs[i], showThumbs));
+        chunk.push(dirEntryHtml(dirs[i], showThumbs, returnPath));
       }
       offset = end;
       const done = offset >= dirs.length;
       if (done) chunk.push(browseTailHtml(data, showThumbs));
       els.dirGrid.insertAdjacentHTML("beforeend", chunk.join(""));
-      if (done) bindBrowseActions();
-
-      if (!done) {
-        browseChunkRaf = requestAnimationFrame(appendChunk);
-        return;
+      if (done) finishList();
+      if (restorePending) {
+        appliedY = applyBrowseScroll(restoreY);
+        restorePending = appliedY < restoreY;
       }
-
-      // チャンク完了後に戻る復元を再適用（途中フレームではユーザー操作を邪魔しない）
-      if (needRestoreAfterChunks && !keepScroll) {
-        const apply = () =>
-          window.scrollTo({ top: restoreY, left: 0, behavior: "auto" });
-        apply();
-        requestAnimationFrame(() => {
-          if (token !== browseRenderToken) return;
-          apply();
-        });
-      }
+      if (!done) browseChunkRaf = requestAnimationFrame(appendChunk);
     }
 
     browseChunkRaf = requestAnimationFrame(appendChunk);
   }
 
-  function destroyReader() {
+  function stopReaderLoading() {
+    flushRecentRead();
+    readerPinGen += 1;
+    pageTurnAnimation?.cancel();
     resetReaderTouch();
     lastReaderScrollAt = -Infinity;
-    if (resumeScrollTimer) {
-      window.clearTimeout(resumeScrollTimer);
-      resumeScrollTimer = 0;
-    }
     pageLoadQueue.clear();
     clearReaderScrollTracking();
     clearReaderResizeTracking();
@@ -883,26 +1229,46 @@
       pageObserver.disconnect();
       pageObserver = null;
     }
+  }
+
+  function destroyReader() {
+    stopReaderLoading();
+    releasePageImages(els.pages);
     els.pages.innerHTML = "";
     els.readerEnd.hidden = true;
     els.readerEnd.style.width = "";
+    els.readerEnd.style.minHeight = "";
     if (els.readerTruncate) {
       els.readerTruncate.hidden = true;
       els.readerTruncate.textContent = "";
     }
     readerImages = [];
+    els.qualityStatus.textContent = "";
+    cancelSeek();
+    failedReaderPages.clear();
     readerRelPath = "";
     pageAlongSizes = [];
     winStart = 0;
     winEnd = 0;
     useReaderWindow = false;
-    readerPinGen += 1;
   }
 
   function saveProgress(relPath, index) {
+    recentDirty = true;
     try {
       if (progressStore) progressStore.save(relPath, index);
       else localStorage.setItem(STORAGE_PROGRESS + relPath, String(index));
+      // 指定ページから移動した後の再読込では、今保存した進捗を使う。
+      const route = parseHash();
+      if (route.mode === "read" && route.path === relPath &&
+          route.pageIndex !== null && route.pageIndex !== index) {
+        const url = new URL(location.href);
+        const params = new URLSearchParams(url.hash.slice(1));
+        params.delete("i");
+        url.hash = params.toString();
+        history.replaceState(history.state, "", url);
+        syncedUrl = location.href;
+      }
     } catch (_) {
       /* private mode 等 */
     }
@@ -918,9 +1284,59 @@
     }
   }
 
+  // 読書位置とドラッグ中の候補を分離し、指を離したページだけを読み込む。
+  function syncSeek() {
+    const total = readerImages.length;
+    const page = lastVisibleIndex + 1;
+    const end = spreadEnd(lastVisibleIndex) + 1;
+    const horizontal = isReaderHorizontal();
+    els.readerSeek.hidden = els.readerBar.hidden || (page === 1 && end >= total) || !total;
+    els.readerSeek.dir = horizontal && !isReaderLtr() ? "rtl" : "ltr";
+    els.seekSlider.setAttribute("aria-orientation", horizontal ? "horizontal" : "vertical");
+    els.seekPrev.disabled = page <= 1;
+    els.seekNext.disabled = end >= total;
+    if (!els.seekPreview.hidden) return;
+    els.seekSlider.max = String(Math.max(total, 1));
+    els.seekSlider.value = String(end === total ? end : page);
+    els.seekSlider.setAttribute("aria-valuetext", `${pageRangeLabel(lastVisibleIndex)} / ${total}ページ`);
+  }
+
+  function cancelSeek() {
+    els.seekPreview.hidden = true;
+    syncSeek();
+  }
+
+  els.seekSlider.addEventListener("input", () => {
+    const label = `${pageRangeLabel(spreadStart(els.seekSlider.valueAsNumber - 1))} / ${readerImages.length}`;
+    els.seekSlider.setAttribute("aria-valuetext", label + "ページ");
+    els.seekPreview.textContent = label;
+    els.seekPreview.hidden = false;
+  });
+  function commitSeek(event) {
+    const target = els.seekSlider.valueAsNumber - 1;
+    els.seekPreview.hidden = true;
+    if (!els.readerSeek.hidden && els.loadingOverlay.hidden && target !== lastVisibleIndex) {
+      // 縦のバーを離したら、上端と右端を隠す操作部を外して先頭から読む。
+      if (!isReaderHorizontal() && event.type === "pointerup") els.readerBar.hidden = true;
+      goToReaderIndex(target);
+    } else {
+      syncSeek();
+    }
+  }
+  // WebKit のタップや元の値に戻したドラッグでは change が届かないことがある。
+  els.seekSlider.addEventListener("pointerup", commitSeek);
+  els.seekSlider.addEventListener("change", commitSeek);
+  els.seekSlider.addEventListener("pointercancel", cancelSeek);
+  els.seekSlider.addEventListener("blur", cancelSeek);
+  els.seekPrev.addEventListener("click", () => goToReaderIndex(adjacentPage(-1)));
+  els.seekNext.addEventListener("click", () => goToReaderIndex(adjacentPage(1)));
+
   function updateProgressLabel(index, total) {
-    els.readerProgress.textContent = `${index + 1} / ${total}`;
-    els.readerProgress.setAttribute("aria-label", `${index + 1} / ${total}ページ。ページへ移動`);
+    const label = pageRangeLabel(index);
+    els.readerProgress.textContent = `${label} / ${total}`;
+    syncSeek();
+    syncQualityStatus();
+    els.readerProgress.setAttribute("aria-label", `${label} / ${total}ページ。${els.readerProgress.title}`);
   }
 
   function applyTruncationBanner(data) {
@@ -930,67 +1346,150 @@
     els.readerTruncate.textContent = msg;
   }
 
-  /**
-   * スロットへ画像を1回だけ挿入する。
-   * @param {HTMLElement} slot
-   * @param {() => void} [onSettled] load/error 後
-   */
+  function showPageSlotError(slot, index) {
+    let panel = slot.querySelector(".page-load-error");
+    if (!panel) {
+      panel = document.createElement("div");
+      panel.className = "page-load-error";
+      const message = document.createElement("span");
+      message.setAttribute("role", "status");
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn ghost";
+      retry.textContent = "再試行";
+      retry.setAttribute("aria-label", `${index + 1}ページの画像を再試行`);
+      retry.addEventListener("click", () => {
+        if (!els.loadingOverlay.hidden || slot.dataset.retrying === "1") return;
+        retry.setAttribute("aria-disabled", "true");
+        message.textContent = "再読み込み中…";
+        slot.dataset.retrying = "1";
+        pageLoadQueue.enqueue(slot, null, true);
+      });
+      panel.append(message, retry);
+      slot.appendChild(panel);
+    }
+    panel.querySelector('[role="status"]').textContent = slot.classList.contains("is-loaded")
+      ? "画質を変更できませんでした。前の画像を表示中です。" : "読み込み失敗";
+    panel.querySelector("button").removeAttribute("aria-disabled");
+    slot.classList.add("error");
+  }
+
+  // 表示中は長押し・画像保存でも使えるよう、ページを取り除くときに解放する。
+  function releasePageImages(container) {
+    container.querySelectorAll('img[src^="blob:"]').forEach(img => URL.revokeObjectURL(img.src));
+  }
+
+  function syncQualityStatus() {
+    const first = readerFigure(lastVisibleIndex);
+    const slots = [first?.querySelector(".page-slot.is-loaded")];
+    if (first?.dataset.spread) slots.push(first.nextElementSibling.querySelector(".page-slot"));
+    let status = "";
+    if (slots.some(slot => slot?.dataset.loading)) status = "画質を変更しています…";
+    else if (slots.some(slot => slot?.classList.contains("error"))) status = "画質を変更できませんでした。設定を閉じて再試行できます。";
+    els.qualityStatus.textContent = status;
+  }
+
   function loadPageSlot(slot, onSettled) {
+    const quality = els.readerQuality.value;
+    const src = slot?.dataset.src;
+    const retrying = slot?.dataset.retrying === "1";
     if (
-      !slot ||
+      !src ||
       !slot.isConnected ||
-      slot.querySelector("img") ||
-      slot.dataset.loading === "1"
+      slot.dataset.loading === "1" ||
+      slot.dataset.quality === quality ||
+      (slot.classList.contains("error") && !retrying)
     ) {
-      if (onSettled) onSettled();
+      onSettled?.();
       return;
     }
-    const src = slot.getAttribute("data-src");
-    if (!src) {
-      if (onSettled) onSettled();
-      return;
-    }
+
+    const figure = slot.closest(".page");
+    const index = Number(figure.dataset.index);
     slot.dataset.loading = "1";
+    const previousImage = slotImages.get(slot);
+    if (previousImage && spreadStart(index) === lastVisibleIndex) syncQualityStatus();
     const im = document.createElement("img");
-    im.src = src;
+    const controller = new AbortController();
+    const { signal } = controller;
     im.alt = "";
     im.decoding = "async";
-    const settle = () => {
+    const settle = (loaded) => {
+      im.onload = im.onerror = null;
+      if (signal.aborted) return;
+      if ((!loaded || !slot.isConnected) && im.src) URL.revokeObjectURL(im.src);
       if (slot.isConnected) {
-        const figure = slot.closest(".page");
-        const anchor = captureReaderAnchor();
-        slot.classList.add("is-loaded");
-        // 未読ページ用の予約幅/高さを実画像のサイズへ解放する。解放で
-        // 前後ページが動くため、現在ページの基準辺を同じ画面位置へ戻す。
-        slot.style.height = "";
-        slot.style.width = "";
-        if (figure && figure.isConnected) {
-          const i = Number(figure.dataset.index);
+        // 縦読みで上端が動くのは前の画像の高さが変わるときと、
+        // 最終画像が縮んでブラウザがスクロール位置を末尾に制限するとき。
+        // ページ送りは枠の大きさが変わらないため、スライド中の位置を補正しない。
+        const horizontal = isReaderHorizontal();
+        const updateEnd = !isReaderPaged() && (horizontal || index === readerImages.length - 1);
+        const anchor = updateEnd || (!horizontal && index < lastVisibleIndex)
+          ? captureReaderAnchor() : null;
+        delete slot.dataset.loading;
+        delete slot.dataset.retrying;
+        if (loaded) {
+          failedReaderPages.delete(index);
+          slot.querySelector(".page-load-error")?.remove();
+          slot.classList.remove("error");
+          slot.classList.add("is-loaded");
+          // 予約寸法を画像の実寸へ解放してから、現在ページの位置を復元する。
+          slot.style.height = "";
+          slot.style.width = "";
+          slot.dataset.quality = quality;
+          slotImages.set(slot, im);
+          if (previousImage) {
+            previousImage.replaceWith(im);
+            URL.revokeObjectURL(previousImage.src);
+          } else {
+            slot.appendChild(im);
+          }
+        } else {
+          separateSpread(figure.hidden ? figure.previousElementSibling : figure);
+          failedReaderPages.add(index);
+          showPageSlotError(slot, index);
+        }
+        if (previousImage && spreadStart(index) === lastVisibleIndex) syncQualityStatus();
+        // 縦の余白は表示範囲外のページ分だけ。範囲を入れ替える直前に実測する。
+        if (horizontal && !isReaderPaged()) {
           const size = pageAlongSize(figure);
-          if (Number.isFinite(i) && size > 0) pageAlongSizes[i] = size;
+          if (size > 0) pageAlongSizes[index] = size;
+          refreshReaderSpacers();
         }
-        refreshReaderSpacers();
-        refreshReaderEndWidth();
+        if (updateEnd) refreshReaderEndSize();
         restoreReaderAnchor(anchor);
+        if (loaded) checkAdjacentSpreads(figure);
       }
-      if (onSettled) onSettled();
+      onSettled?.();
     };
-    im.addEventListener("load", settle, { once: true });
-    im.addEventListener(
-      "error",
-      () => {
-        if (slot.isConnected) {
-          slot.classList.add("error");
-          slot.insertAdjacentHTML(
-            "beforeend",
-            `<span class="err-msg">読み込み失敗</span>`
-          );
-        }
-        settle();
-      },
-      { once: true }
-    );
-    slot.appendChild(im);
+    im.onload = () => settle(true);
+    im.onerror = () => settle(false);
+    const url = new URL(src, location.href);
+    if (quality) url.searchParams.set("template", quality);
+    if (retrying) url.searchParams.set("_reviewRetry", String(Date.now()));
+    // WebKit では img.src を外すだけでは通信枠が解放されない。
+    fetch(url, { signal })
+      .then(response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.blob();
+      })
+      .then(blob => {
+        if (!signal.aborted) im.src = URL.createObjectURL(blob);
+      })
+      .catch(() => {
+        if (!signal.aborted) settle(false);
+      });
+    return () => {
+      controller.abort();
+      im.onload = im.onerror = null;
+      if (im.src) URL.revokeObjectURL(im.src);
+      im.removeAttribute("src");
+      delete slot.dataset.loading;
+      if (retrying) {
+        delete slot.dataset.retrying;
+        if (slot.isConnected) showPageSlotError(slot, index);
+      }
+    };
   }
 
   /**
@@ -1045,7 +1544,8 @@
   }
 
   function pageAlongSize(el) {
-    return isReaderHorizontal() ? el.offsetWidth : el.offsetHeight;
+    // 端数をページごとに丸めると、余白への置き換え時に数pxずれる。
+    return isReaderHorizontal() ? el.offsetWidth : el.getBoundingClientRect().height;
   }
 
   function pageAlongViewportEdge(el) {
@@ -1088,39 +1588,26 @@
       // ブラウザのscroll anchoringやスクロール範囲の変化によって、
       // layout後のscrollYは既に補正されていることがある。現在位置へ
       // 残った画面上の差分だけ足し、補正前のscroll値へ巻き戻さない。
-      setReaderScrollAlong(getReaderScrollAlong() + edgeAfter - anchor.edge);
+      const delta = edgeAfter - anchor.edge;
+      // 同じ位置への scrollTo でもブラウザのスクロールが中断される。
+      if (Math.abs(delta) >= 0.5) setReaderScrollAlong(getReaderScrollAlong() + delta);
     }
   }
 
   /**
-   * 現在ページ判定の基準線。縦はスティッキーバー直下、横（右開き）はステージ右端。
+   * メニューは画像に重ねる。現在ページは表示状態にかかわらず画面の読み始めの辺で判定する。
    */
   function readerViewportAnchor() {
     if (isReaderHorizontal() && els.readerStage) {
       const rect = els.readerStage.getBoundingClientRect();
       return isReaderLtr() ? rect.left + 4 : rect.right - 4;
     }
-    return ((els.readerBar && els.readerBar.offsetHeight) || 0) + 4;
+    return 4;
   }
 
   function toggleReaderBar() {
-    syncReaderProgressFromScroll();
-    const anchor = captureReaderAnchor();
-    const size = anchor.element ? pageAlongSize(anchor.element) : 0;
-    // 縦幅合わせで画像が伸縮しても、ページ内の同じ位置を表示する。
-    const offsetRatio = size > 0 ? (anchor.edge - readerViewportAnchor()) / size : 0;
-
     els.readerBar.hidden = !els.readerBar.hidden;
-    applyPageFitClass(getStoredPageFit());
-    clearPageSlotInlineSizes();
-    pageAlongSizes = [];
-    refreshReaderSpacers();
-    refreshReaderEndWidth();
-    if (anchor.element) {
-      anchor.edge = readerViewportAnchor() + offsetRatio * pageAlongSize(anchor.element);
-      restoreReaderAnchor(anchor);
-    }
-    syncReaderProgressFromScroll();
+    cancelSeek();
   }
 
   function readerPageGap() {
@@ -1135,7 +1622,7 @@
 
   /**
    * 未ロードページの進行方向サイズ。
-   * 縦・横幅合わせ: 列幅×1.5。縦・縦幅合わせ: ビューポート高さ−バー。
+   * 縦・横幅合わせ: 列幅×1.5。縦・縦幅合わせ: ビューポート高さ。
    * 横・横幅合わせ: ステージ幅と高さ×2/3の小さい方。
    * 横・縦幅合わせ: 高さ×2/3（aspect 2/3 の幅見積もり）。
    */
@@ -1145,8 +1632,7 @@
         (els.readerStage && els.readerStage.clientHeight) ||
         (els.pages && els.pages.clientHeight) ||
         0;
-      const bar = (els.readerBar && els.readerBar.offsetHeight) || 0;
-      const fallbackHeight = Math.max(120, readerViewportHeight() - bar);
+      const fallbackHeight = Math.max(120, readerViewportHeight());
       const estimatedWidth = Math.round((measuredHeight > 0 ? measuredHeight : fallbackHeight) * (2 / 3));
       if (isReaderFitHeight()) return estimatedWidth;
       const stageWidth = (els.readerStage && els.readerStage.clientWidth) || window.innerWidth || 400;
@@ -1155,13 +1641,12 @@
         : Math.max(1, Math.round(stageWidth));
     }
     if (isReaderFitHeight()) {
-      const bar = (els.readerBar && els.readerBar.offsetHeight) || 0;
-      return Math.max(120, readerViewportHeight() - bar);
+      return Math.max(120, readerViewportHeight());
     }
     const w =
       (els.pages && els.pages.clientWidth) ||
       Math.min(window.innerWidth || 400, 920);
-    return Math.round(w * 1.5);
+    return w * 1.5;
   }
 
   function spacerPixelAlong(from, toExclusive) {
@@ -1175,21 +1660,28 @@
   }
 
   /**
-   * 横読みの末尾が画面右端まで移動できるよう、読了表示の
-   * 外側幅を補う。width は全体幅（グローバル box-sizing: border-box）で扱う。
+   * 最終ページの開始辺を進捗判定の基準線まで移動できるよう、読了表示の寸法を補う。
    */
-  function refreshReaderEndWidth() {
+  function refreshReaderEndSize() {
     const end = els.readerEnd;
     const stage = els.readerStage;
+    if (!end) return;
+    if (!isReaderHorizontal()) {
+      end.style.width = "";
+      const last = readerFigure(spreadStart(readerImages.length - 1));
+      end.style.minHeight = last
+        ? `${Math.max(0, document.documentElement.clientHeight - last.offsetHeight)}px`
+        : "";
+      return;
+    }
+    end.style.minHeight = "";
     if (
-      !end ||
       !stage ||
       end.hidden ||
       !readerImages.length ||
-      !isReaderHorizontal() ||
       (!isReaderFitHeight() && !isReaderCompactHorizontalWidth())
     ) {
-      if (end) end.style.width = "";
+      end.style.width = "";
       return;
     }
     const stageWidth = stage.clientWidth;
@@ -1198,7 +1690,7 @@
     // 一度自然幅へ戻して offsetWidth から padding 込みの外側幅を得る。
     end.style.width = "";
     const naturalOuterWidth = end.offsetWidth;
-    const lastIndex = readerImages.length - 1;
+    const lastIndex = spreadStart(readerImages.length - 1);
     const lastPage = els.pages.querySelector(
       `.page[data-index="${lastIndex}"]`
     );
@@ -1248,11 +1740,12 @@
       // 横幅合わせでも、一度測った縦寸法は再表示時の予約に使う。
       slot.style.height = `${known}px`;
     }
+    if (failedReaderPages.has(index)) showPageSlotError(slot, index);
     return figure;
   }
 
   function captureVisiblePageHeights() {
-    els.pages.querySelectorAll(".page").forEach((el) => {
+    els.pages.querySelectorAll(".page:not([hidden]):not([data-spread])").forEach((el) => {
       const i = Number(el.dataset.index);
       const size = pageAlongSize(el);
       if (Number.isFinite(i) && size > 0) pageAlongSizes[i] = size;
@@ -1304,10 +1797,14 @@
     if (pageObserver) return;
     const horizontal = isReaderHorizontal();
     pageObserver = new IntersectionObserver(
-      (entries) => {
+      (entries, observer) => {
+        if (observer !== pageObserver) return;
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           pageLoadQueue.enqueue(entry.target.querySelector(".page-slot"));
+          if (entry.target.dataset.spread) {
+            pageLoadQueue.enqueue(entry.target.nextElementSibling.querySelector(".page-slot"));
+          }
         }
       },
       {
@@ -1392,6 +1889,9 @@
     const range = RQ.readerWindowRange
       ? RQ.readerWindowRange(center, total, READER_WINDOW_RADIUS)
       : { start: 0, end: total };
+    // 消す範囲と残す範囲の境界が見開きに当たったら2枚とも範囲外にする。
+    if (readerFigure(range.start)?.hidden) range.start++;
+    if (readerFigure(range.end)?.hidden) range.end--;
     if (
       !(opts && opts.force) &&
       range.start === winStart &&
@@ -1403,11 +1903,7 @@
 
     const preserveScroll = !!(opts && opts.preserveScroll);
     const alongBeforeScroll = getReaderScrollAlong();
-    const anchorIndex = lastVisibleIndex;
-    const anchorBefore = preserveScroll
-      ? els.pages.querySelector(`.page[data-index="${anchorIndex}"]`)
-      : null;
-    const anchorEdge = anchorBefore ? pageAlongViewportEdge(anchorBefore) : null;
+    const anchor = preserveScroll ? captureReaderAnchor() : null;
     captureVisiblePageHeights();
     const topH = spacerPixelAlong(0, range.start);
     const botH = spacerPixelAlong(range.end, total);
@@ -1417,6 +1913,7 @@
       const index = Number(figure.dataset.index);
       if (index < range.start || index >= range.end) {
         if (pageObserver) pageObserver.unobserve(figure);
+        releasePageImages(figure);
         figure.remove();
       }
     });
@@ -1442,35 +1939,23 @@
     readerSpacer("bottom", botH);
     winStart = range.start;
     winEnd = range.end;
+    refreshReaderEndSize();
     observeReaderPages();
-    if (preserveScroll) {
-      const anchorAfter = els.pages.querySelector(
-        `.page[data-index="${anchorIndex}"]`
-      );
-      const edgeAfter = anchorAfter ? pageAlongViewportEdge(anchorAfter) : null;
-      if (
-        isReaderHorizontal() &&
-        typeof anchorEdge === "number" &&
-        typeof edgeAfter === "number"
-      ) {
-        applyHorizontalScrollForScreenDelta(anchorEdge - edgeAfter);
-      } else {
-        const nextAlong =
-          typeof anchorEdge === "number" && typeof edgeAfter === "number"
-            ? getReaderScrollAlong() + edgeAfter - anchorEdge
-            : alongBeforeScroll;
-        setReaderScrollAlong(nextAlong);
-      }
+    if (anchor?.element?.isConnected) {
+      restoreReaderAnchor(anchor);
+    } else if (preserveScroll && getReaderScrollAlong() !== alongBeforeScroll) {
+      setReaderScrollAlong(alongBeforeScroll);
     }
   }
 
   /**
    * リーダー内のページ位置へ移動（smooth 禁止）。
-   * 縦はスティッキーバー直下、横は右開きなのでステージ右端に合わせる。
+   * 縦はウィンドウ上端、横は読み始め側のステージ端に合わせる。
    * @param {number} index
    */
   function scrollReaderToIndex(index) {
-    refreshReaderEndWidth();
+    pageTurnAnimation?.cancel();
+    refreshReaderEndSize();
     if (
       useReaderWindow &&
       !els.pages.querySelector(`.page[data-index="${index}"]`)
@@ -1498,9 +1983,7 @@
       setReaderScrollAlong(0);
       return;
     }
-    const barH = (els.readerBar && els.readerBar.offsetHeight) || 0;
-    const top =
-      target.getBoundingClientRect().top + window.scrollY - barH;
+    const top = target.getBoundingClientRect().top + window.scrollY;
     setReaderScrollAlong(top);
   }
 
@@ -1508,12 +1991,44 @@
     const total = readerImages.length;
     if (!total) return;
     readerPinGen += 1;
-    const next = Math.min(total - 1, Math.max(0, index | 0));
+    const next = spreadStart(Math.min(total - 1, Math.max(0, index | 0)));
     lastVisibleIndex = next;
     rebuildReaderWindow(next, { preserveScroll: false });
     scrollReaderToIndex(next);
+    prioritizeReaderPage(next);
+    if (isReaderPaged() || els.readerSpreads.checked) enqueuePrefetchAround(next);
     updateProgressLabel(next, total);
     saveProgress(readerRelPath, next);
+  }
+
+  function renderReaderPageAtSpacer(anchor) {
+    const direction = isReaderHorizontal() && !isReaderLtr() ? -1 : 1;
+    for (const pos of ["top", "bottom"]) {
+      const spacer = els.pages.querySelector(`.page-spacer[data-pos="${pos}"]`);
+      if (!spacer) continue;
+      const edge = pageAlongViewportEdge(spacer);
+      let offset = (anchor - edge) * direction;
+      const gap = readerPageGap();
+      // 先頭スペーサー後の隙間も、省略した最後のページに含める。
+      const extent = pageAlongSize(spacer) + (pos === "top" ? gap : 0);
+      if (offset < 0 || offset >= extent) continue;
+
+      const first = pos === "top" ? 0 : winEnd;
+      const last = (pos === "top" ? winStart : readerImages.length) - 1;
+      const fallback = estimatedPageAlongSize();
+      let index = first;
+      for (; index < last; index += 1) {
+        const step = (pageAlongSizes[index] || fallback) + gap;
+        if (offset < step) break;
+        offset -= step;
+      }
+      rebuildReaderWindow(index);
+      restoreReaderAnchor({
+        element: els.pages.querySelector(`.page[data-index="${index}"]`),
+        edge: anchor - direction * offset,
+      });
+      return;
+    }
   }
 
   /**
@@ -1522,15 +2037,18 @@
    * 仮想化時は data-index（DOM 順ではない）を現在ページにする。
    */
   function syncReaderProgressFromScroll() {
-    if (readerResizeActive || readerResizeRaf) return;
+    // ページ送り中は一時的なスライド位置で読書進捗を上書きしない。
+    if (isReaderPaged() || readerResizeActive || readerResizeRaf) return;
+    const anchor = readerViewportAnchor();
+    if (useReaderWindow) renderReaderPageAtSpacer(anchor);
     const pageEls = els.pages.querySelectorAll(".page");
     if (!pageEls.length) return;
     const total = readerImages.length;
     const relPath = readerRelPath;
-    const anchor = readerViewportAnchor();
     const horizontal = isReaderHorizontal();
     let currentIdx = Number(pageEls[0].dataset.index) || 0;
     for (let i = 0; i < pageEls.length; i++) {
+      if (pageEls[i].hidden) continue;
       const edge = pageAlongViewportEdge(pageEls[i]);
       // 縦: 上辺が基準線を越えたら現在。横は読み始め辺が基準線に達したら現在。
       const passed = horizontal
@@ -1543,14 +2061,15 @@
     }
     if (currentIdx !== lastVisibleIndex) {
       lastVisibleIndex = currentIdx;
+      prioritizeReaderPage(currentIdx);
       updateProgressLabel(currentIdx, total);
       saveProgress(relPath, currentIdx);
     }
     if (!useReaderWindow) return;
     const margin = Math.max(4, Math.floor(READER_WINDOW_RADIUS / 4));
     if (
-      lastVisibleIndex <= winStart + margin ||
-      lastVisibleIndex >= winEnd - 1 - margin
+      (winStart > 0 && lastVisibleIndex <= winStart + margin) ||
+      (winEnd < total && lastVisibleIndex >= winEnd - 1 - margin)
     ) {
       rebuildReaderWindow(lastVisibleIndex, { preserveScroll: true });
     }
@@ -1637,10 +2156,12 @@
 
     const widthChanged = readerResizeWidthChanged(previousSize, nextSize);
     const verticalHeightOnly = !isReaderHorizontal() && !widthChanged;
-    const preserveVerticalAnchor = verticalHeightOnly && isReaderFitHeight();
+    const preserveVerticalAnchor = verticalHeightOnly &&
+      (isReaderFitHeight() || !!els.pages.querySelector(".page[data-spread]"));
     // 縦読み・横幅合わせでは高さだけのviewport変化で画像寸法が変わらない。
     // キャッシュ再計算や強制スクロールを行わず、スクロール位置をそのまま保つ。
     if (verticalHeightOnly && !preserveVerticalAnchor) {
+      refreshReaderEndSize();
       syncReaderProgressFromScroll();
       return;
     }
@@ -1654,7 +2175,7 @@
       // 実測値/予約値と新しい fallback からスペーサーを再計算する。
       pageAlongSizes = [];
       refreshReaderSpacers();
-      refreshReaderEndWidth();
+      refreshReaderEndSize();
       if (preserveVerticalAnchor) {
         // 縦幅合わせは画像高さが変わるため、CSS反映前の同じfigureの
         // 画面位置を復元し、ページ途中の読み位置を維持する。
@@ -1672,6 +2193,9 @@
 
   function scheduleReaderResize() {
     if (els.readerView.hidden || !readerImages.length) return;
+    // 拡大中の1本指操作はブラウザのパンに任せ、ページ先頭へ引き戻さない。
+    els.readerStage.classList.toggle("is-zoomed", isReaderZoomed());
+    if (isReaderZoomed()) return;
     const nextSize = getReaderResizeSize();
     if (isSameReaderResizeSize(nextSize, readerResizePendingSize)) return;
     readerResizePendingSize = nextSize;
@@ -1685,6 +2209,7 @@
 
   function bindReaderResizeTracking() {
     clearReaderResizeTracking();
+    els.readerStage.classList.toggle("is-zoomed", isReaderZoomed());
     readerResizeSize = getReaderResizeSize();
     readerResizeHandler = scheduleReaderResize;
     window.addEventListener("resize", readerResizeHandler, { passive: true });
@@ -1730,11 +2255,37 @@
         syncReaderProgressFromScroll();
       });
     };
-    getReaderScrollRoot().addEventListener("scroll", readerScrollHandler, {
-      passive: true,
-    });
+    if (!isReaderPaged()) {
+      getReaderScrollRoot().addEventListener("scroll", readerScrollHandler, {
+        passive: true,
+      });
+    }
     if (isReaderHorizontal() && els.readerStage) {
+      let lastWheelAt = -Infinity;
+      let wheelDistance = 0;
+      let turned = false;
       readerWheelHandler = (ev) => {
+        if (ev.ctrlKey || ev.metaKey) return;
+        if (isReaderPaged()) {
+          if (isReaderZoomed()) return;
+          ev.preventDefault();
+          // トラックパッドの慣性で連続してページが飛ばないよう、ひとまとまりで1回。
+          const now = performance.now();
+          if (now - lastWheelAt > 160) {
+            wheelDistance = 0;
+            turned = false;
+          }
+          lastWheelAt = now;
+          if (turned) return;
+          const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX)
+            ? ev.deltaY : pageDeltaForSide(ev.deltaX);
+          wheelDistance += ev.deltaMode === 0 ? delta : delta * 40;
+          if (Math.abs(wheelDistance) >= 32) {
+            turned = true;
+            turnReaderPage(Math.sign(wheelDistance));
+          }
+          return;
+        }
         if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
         ev.preventDefault();
         // 縦ホイールの下方向は論理的な次ページ。RTL/LTRでは
@@ -1759,11 +2310,11 @@
     const gen = ++readerPinGen;
     const pin = () => {
       if (gen !== readerPinGen) return;
-      lastVisibleIndex = keepIndex;
+      lastVisibleIndex = spreadStart(keepIndex);
       refreshReaderSpacers();
-      scrollReaderToIndex(keepIndex);
-      enqueuePrefetchAround(keepIndex);
-      if (total) updateProgressLabel(keepIndex, total);
+      scrollReaderToIndex(lastVisibleIndex);
+      enqueuePrefetchAround(lastVisibleIndex);
+      if (total) updateProgressLabel(lastVisibleIndex, total);
     };
     pin();
     requestAnimationFrame(() => {
@@ -1777,6 +2328,8 @@
    */
   function relayoutReaderForAxis() {
     if (els.readerView.hidden || !readerImages.length) return;
+    resetReaderTouch();
+    pageTurnAnimation?.cancel();
     const keepIndex = lastVisibleIndex;
     applyPageFitClass(getStoredPageFit());
     clearPageSlotInlineSizes();
@@ -1856,7 +2409,7 @@
     if (els.readerView.hidden || !readerImages.length) return;
     const keepIndex = lastVisibleIndex;
     refreshReaderSpacers();
-    refreshReaderEndWidth();
+    refreshReaderEndSize();
     pinCurrentReaderPage(keepIndex);
   }
 
@@ -1871,9 +2424,27 @@
     relayoutReaderForDirection();
   }
 
+  function prioritizeReaderPage(index) {
+    // 近くの先読みは残し、遠くへ移動したときは以前の通信で枠を塞がない。
+    pageLoadQueue.cancelWhere((slot) => {
+      if (!slot.isConnected) return true;
+      if (slot.dataset.retrying && !slot.dataset.loading) return false;
+      const figure = slot.closest(".page");
+      if (Math.abs(Number(figure.dataset.index) - index) <= 4) return false;
+      const rect = figure.getBoundingClientRect();
+      return isReaderHorizontal()
+        ? rect.right < -200 || rect.left > window.innerWidth + 200
+        : rect.bottom < -200 || rect.top > window.innerHeight + 200;
+    });
+    const target = els.pages.querySelector(`.page[data-index="${index}"] .page-slot`);
+    if (target && !target.dataset.loading && target.dataset.quality !== els.readerQuality.value) {
+      pageLoadQueue.enqueue(target, null, true);
+    }
+  }
+
   function enqueuePrefetchAround(index) {
     const total = readerImages.length;
-    const idxs = [index - 1, index, index + 1].filter(
+    const idxs = [index, index + 1, index - 1].filter(
       (i) => i >= 0 && i < total
     );
     idxs.forEach((i) => {
@@ -1899,8 +2470,13 @@
     showReader();
     const images = data.images || [];
     const title = data.name || data.path || "作品";
+    const volume = RQ.volumePart(data.path || "");
+    const series = volume && !volume.title ? volume.parent.split("/").pop() : "";
+    els.readerSeries.hidden = !series;
+    els.readerSeries.textContent = series;
     els.readerTitle.textContent = title;
-    document.title = `${title} — 作品プレビュー`;
+    els.readerTitle.title = data.path || title;
+    document.title = `${series ? series + " / " : ""}${title} — 作品プレビュー`;
     applyTruncationBanner(data);
 
     window.scrollTo({ top: 0, left: 0, behavior: "auto" });
@@ -1914,9 +2490,11 @@
 
     readerImages = images;
     readerRelPath = data.path || "";
+    els.readerProgress.title = volume ? "ページ・巻へ移動" : "ページへ移動";
     pageAlongSizes = [];
     useReaderWindow = images.length > READER_VIRT_THRESHOLD;
     els.readerEnd.hidden = false;
+    els.btnReaderFinish.textContent = data.imageTruncated ? "ページへ移動" : "読了メニュー";
 
     let start;
     if (typeof pageIndex === "number" && Number.isFinite(pageIndex)) {
@@ -1926,62 +2504,24 @@
     }
     start = Math.min(Math.max(0, start), images.length - 1);
     lastVisibleIndex = start;
+    recentDirty = true;
+    flushRecentRead();
     updateProgressLabel(start, images.length);
 
     rebuildReaderWindow(start, { force: true });
+    scrollReaderToIndex(start);
+    enqueuePrefetchAround(start);
     bindReaderScrollTracking();
     bindReaderResizeTracking();
-
-    if (start <= 0) {
-      enqueuePrefetchAround(0);
-      if (isReaderHorizontal()) {
-        // 初回の位置補正も、直後のキー操作があれば世代番号で取り消す。
-        pinCurrentReaderPage(0);
-      }
-      syncReaderProgressFromScroll();
-      return;
-    }
-
-    const total = images.length;
-    const prefetchIdx = [start - 1, start, start + 1].filter(
-      (i) => i >= 0 && i < total
-    );
-    let pending = prefetchIdx.length;
-    let finished = false;
-    const resumeGen = readerPinGen;
-    const finishResumeScroll = () => {
-      if (finished) return;
-      finished = true;
-      // 読み方向・合わせ方の切替やページ操作後に、古い非同期復帰を実行しない。
-      if (resumeGen !== readerPinGen) return;
-      window.clearTimeout(resumeScrollTimer);
-      resumeScrollTimer = 0;
-      scrollReaderToIndex(start);
-      syncReaderProgressFromScroll();
-    };
-    const onOneSettled = () => {
-      pending -= 1;
-      if (pending <= 0) finishResumeScroll();
-    };
-    prefetchIdx.forEach((i) => {
-      const slot = els.pages.querySelector(
-        `.page[data-index="${i}"] .page-slot`
-      );
-      if (slot) pageLoadQueue.enqueue(slot, onOneSettled, true);
-      else onOneSettled();
-    });
-    resumeScrollTimer = window.setTimeout(finishResumeScroll, 1200);
   }
 
   async function navigate(mode, path, opts) {
-    if (opts && opts.restoreScroll) {
-      restoreBrowseScrollOnNext = true;
-    }
     setHash(mode, path || "", opts);
-    await syncFromHash();
+    await syncFromHash({ restoreScroll: opts?.restoreScroll });
   }
 
   let syncSeq = 0;
+  let syncedUrl = "";
 
   function syncBrowseSortButtons(sort) {
     els.browseSort.querySelectorAll("[data-sort-key]").forEach((button) => {
@@ -2002,61 +2542,91 @@
     });
   }
 
-  async function syncFromHash({ resetScroll = false } = {}) {
+  function showBrowseError(path, error) {
+    destroyReader();
+    showBrowse();
+    current = null;
+    showLocation(path, "", null);
+    const name = path.split("/").pop() || "ルート";
+    document.title = `${name} — 作品プレビュー`;
+    els.btnBack.hidden = !path;
+    const goUp = () => navigate("browse", parentPathOf(path), { restoreScroll: true });
+    els.btnBack.onclick = goUp;
+    const reason = error.message === "not_found" ? "フォルダが見つかりません。"
+      : error.message === "access_denied" ? "このフォルダにはアクセスできません。"
+      : "接続を確認して、もう一度お試しください。";
+    els.browseStatus.textContent = `「${name}」の読み込みに失敗しました。${reason}`;
+    const actions = document.createElement("div");
+    actions.className = "browse-error-actions";
+    function addButton(label, action) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn";
+      button.textContent = label;
+      button.onclick = action;
+      actions.appendChild(button);
+    }
+    addButton("再試行", () => syncFromHash({ restoreScroll: true }));
+    if (path) addButton("親フォルダへ", goUp);
+    els.dirGrid.className = "grid";
+    els.dirGrid.replaceChildren(actions);
+    applyBrowseScroll(0);
+  }
+
+  async function syncFromHash({ resetScroll = false, restoreScroll = false } = {}) {
     const seq = ++syncSeq;
+    syncedUrl = location.href;
     // 前フォルダの段階描画が残らないようにする
     cancelBrowseChunkRender();
     const route = parseHash();
     const { mode, path, pageIndex, query, sort } = route;
     els.browseQuery.value = query;
+    syncSearchClear();
     syncBrowseSortButtons(sort);
     const prevPath = current ? current.path || "" : "";
     const nextPath = path || "";
 
-    // 遷移前の一覧スクロールを記憶（戻るスワイプ用）
+    // 取得中の中間位置で遷移元を上書きしない。
     saveCurrentBrowseScroll();
+    const browseKey = browseHash(nextPath, query, sort);
+    const shouldRestore = !resetScroll && (
+      restoreScroll || isBrowseBackNavigation(prevPath, nextPath) || renderedBrowseHash === browseKey
+    );
+    const restoreY = shouldRestore ? browseScrollByHash.get(browseKey) ?? 0 : 0;
+    renderedBrowseHash = null;
 
-    if (resetScroll) {
-      restoreBrowseScrollOnNext = false;
-      keepBrowseScrollOnNext = false;
-      browseScrollByPath.delete(nextPath);
-    } else if (restoreBrowseScrollOnNext || isBrowseBackNavigation(prevPath, nextPath)) {
-      restoreBrowseScrollOnNext = true;
-    } else if (prevPath === nextPath && mode !== "read") {
-      keepBrowseScrollOnNext = true;
-    } else {
-      // 前進で入る先の古い位置は捨て、先頭から表示する
-      browseScrollByPath.delete(nextPath);
-      keepBrowseScrollOnNext = false;
-    }
-
+    // 一覧 API が古い画像の接続待ちにならないよう、画面を残したまま先に中断する。
+    if (!els.readerView.hidden) stopReaderLoading();
     setLoadingOverlay(true);
     try {
-      const data = await fetchBrowse(path, route);
+      let data = await fetchBrowse(path, route);
       if (seq !== syncSeq) return;
+      // 保存した読書URLの画像がなくなった場合だけ、表紙付きの一覧に戻す。
+      if (mode === "read" && !data.images.length && thumbsEnabled()) {
+        data = await fetchBrowse(path, { ...route, mode: "browse" });
+        if (seq !== syncSeq) return;
+      }
       // 画像だけの葉フォルダに到達したら、一覧を挟まずリーダーへ自動遷移
       const isImageLeaf =
         data.readable &&
         data.images.length > 0 &&
         (data.dirCount ?? data.dirs.length) === 0;
-      if (isImageLeaf || (mode === "read" && data.readable && data.images.length)) {
-        // 親一覧のスクロール記憶は維持。復元フラグは戻るまで持ち越す
-        keepBrowseScrollOnNext = false;
+      // 書庫直下の明示的な一覧URL（#path=）は「一覧へ」の戻り先にもなる。
+      const autoOpenLeaf = isImageLeaf && (data.path || !location.hash);
+      if (autoOpenLeaf || (mode === "read" && data.readable && data.images.length)) {
         current = data;
         renderCrumbs(data.path || "");
         if (mode !== "read") {
           // 履歴を積まず browse→read に置換。戻るスワイプ＝親一覧
           setHash("read", path, { replace: true });
-          readerCanHistoryBack = true;
+          syncedUrl = location.href;
         }
         openReader(data, pageIndex);
-        browseScrollSaveLocked = false;
         return;
       }
-      readerCanHistoryBack = false;
       destroyReader();
       showBrowse();
-      renderBrowse(data);
+      renderBrowse(data, browseKey, restoreY);
       document.title = data.name
         ? `${data.name} — 作品プレビュー`
         : "作品プレビュー";
@@ -2066,12 +2636,8 @@
         return;
       }
       cancelBrowseChunkRender();
-      destroyReader();
-      showBrowse();
-      els.dirGrid.innerHTML = "";
-      els.browseStatus.textContent = `読み込みに失敗しました: ${e.message}`;
-      applyBrowseScroll(nextPath);
-  } finally {
+      showBrowseError(path, e);
+    } finally {
       if (seq === syncSeq) setLoadingOverlay(false);
     }
   }
@@ -2085,10 +2651,8 @@
     } else {
       dialog.setAttribute("open", "");
     }
-    const focusTarget =
-      dialog.querySelector('input[type="radio"]:checked:not(:disabled)') ||
-      dialog.querySelector("button:not(:disabled)");
-    if (focusTarget) focusTarget.focus();
+    dialog.scrollTop = 0;
+    els.btnCloseReaderSettings.focus({ preventScroll: true });
   }
 
   function closeReaderSettings() {
@@ -2127,7 +2691,73 @@
     }
   }
 
-  function openReaderPageJump() {
+  // 一覧遷移とは別の要求にして、巻を探すだけで読書中の画像や一覧を中断しない。
+  let volumeRequest = null;
+  function cancelVolumeRequest() {
+    volumeRequest?.abort();
+    volumeRequest = null;
+  }
+
+  async function changeVolume(volume) {
+    cancelVolumeRequest();
+    volumeRequest = new AbortController();
+    const { signal } = volumeRequest;
+    els.btnPrevVolume.disabled = els.btnNextVolume.disabled = true;
+    els.readerVolumeStatus.textContent = "巻を開いています…";
+    try {
+      // 表紙なし一覧の readable は未調査でも false。移動先の画像は選択時に確認する。
+      const data = await requestBrowse(volume.path, { mode: "read" }, signal);
+      if (signal.aborted || !els.readerPageJumpDialog.open) return;
+      if (data.path !== volume.path || !data.readable || !data.images?.length) {
+        els.readerVolumeStatus.textContent = "この巻には読める画像がありません。";
+        return;
+      }
+      // 巻をまたいでも「一覧へ」は元の検索結果や最近読んだ作品に戻す。
+      setHash("read", data.path, { replace: true });
+      syncedUrl = location.href;
+      current = data;
+      renderCrumbs(data.path);
+      openReader(data, null);
+    } catch (_) {
+      if (!signal.aborted) els.readerVolumeStatus.textContent = "巻を開けませんでした。もう一度お試しください。";
+    } finally {
+      if (!signal.aborted) els.btnPrevVolume.disabled = els.btnNextVolume.disabled = false;
+    }
+  }
+
+  async function loadVolumeLinks() {
+    cancelVolumeRequest();
+    const part = RQ.volumePart(readerRelPath);
+    const nav = els.readerVolumeNav;
+    nav.hidden = !part;
+    if (!part) return;
+    volumeRequest = new AbortController();
+    const { signal } = volumeRequest;
+    const status = els.readerVolumeStatus;
+    els.btnPrevVolume.hidden = els.btnNextVolume.hidden = true;
+    status.textContent = "前後の巻を確認しています…";
+    try {
+      const listing = await requestBrowse(part.parent, { mode: "read" }, signal);
+      if (signal.aborted || !els.readerPageJumpDialog.open) return;
+      const { previous, next } = RQ.adjacentVolumes(readerRelPath, listing);
+      status.textContent = "";
+      nav.hidden = !previous && !next;
+      for (const [button, label, volume] of [
+        [els.btnPrevVolume, "前巻", previous],
+        [els.btnNextVolume, "次巻", next],
+      ]) {
+        if (!volume) continue;
+        button.hidden = false;
+        button.disabled = false;
+        button.textContent = `${label}　${volume.name}`;
+        button.onclick = () => changeVolume(volume);
+      }
+    } catch (_) {
+      if (!signal.aborted) status.textContent = "前後の巻を確認できませんでした。";
+    }
+  }
+
+  function openReaderPageJump(finished = false) {
     const dialog = els.readerPageJumpDialog;
     const total = readerImages.length;
     if (
@@ -2139,6 +2769,9 @@
     ) {
       return;
     }
+    els.readerPageJumpTitle.textContent = finished ? "読了" : els.readerProgress.title;
+    els.readerPageJumpForm.hidden = finished;
+    els.readerFinishActions.hidden = !finished && (spreadEnd(lastVisibleIndex) !== total - 1 || !!current?.imageTruncated);
     syncReaderPageJumpControls(lastVisibleIndex + 1, total);
     if (els.readerPageDirectEntry) els.readerPageDirectEntry.open = false;
     if (typeof dialog.showModal === "function") {
@@ -2146,10 +2779,12 @@
     } else {
       dialog.setAttribute("open", "");
     }
-    els.readerPageSlider.focus();
+    loadVolumeLinks();
+    if (!finished) els.readerPageSlider.focus();
   }
 
   function closeReaderPageJump() {
+    cancelVolumeRequest();
     const dialog = els.readerPageJumpDialog;
     if (!dialog) return;
     if (readerImages.length) {
@@ -2187,8 +2822,46 @@
     syncReaderPageJumpControls(Number(slider.value) + delta, total);
   }
 
+  // 設定画面と同じテンプレートのIDだけを保存し、既定ではサーバー設定に従う。
+  const templates = window.ImageTemplates || [];
+  for (const { id, label } of templates) els.readerQuality.add(new Option(label, id));
+  function updateTemplateHint() {
+    const preset = templates.find(item => item.id === els.readerQuality.value);
+    els.readerQualityHint.textContent = preset
+      ? `${preset.size} px ・ 品質 ${preset.quality} ・ ${["", "高速", "バランス", "高圧縮"][preset.mode]}モード`
+      : "サーバーの画質設定を使います。選択はこのブラウザに保存されます。";
+  }
+  try {
+    const saved = localStorage.getItem(STORAGE_QUALITY);
+    if (Array.from(els.readerQuality.options).some(option => option.value === saved)) {
+      els.readerQuality.value = saved;
+    }
+  } catch (_) { /* 保存先が使えなくても画質は選択できる。 */ }
+
+  updateTemplateHint();
+  els.readerQuality.addEventListener("change", () => {
+    updateTemplateHint();
+    try {
+      localStorage.setItem(STORAGE_QUALITY, els.readerQuality.value);
+    } catch (_) { /* このタブだけに反映する。 */ }
+    if (!readerImages.length) return;
+    // 前の変換結果が後から表示されないように通信と監視を更新する。
+    // 表示中の画像は次の画像の読み込みが終わるまで残す。
+    pageLoadQueue.clear();
+    pageObserver?.disconnect();
+    pageObserver = null;
+    failedReaderPages.clear();
+    els.pages.querySelectorAll(".page-slot.error").forEach(slot => {
+      slot.classList.remove("error");
+      slot.querySelector(".page-load-error")?.remove();
+      delete slot.dataset.retrying;
+    });
+    els.qualityStatus.textContent = "";
+    enqueuePrefetchAround(lastVisibleIndex);
+    observeReaderPages();
+  });
+
   // サムネイル・テーマの復元（サムネイルは既定オフ＝軽量）
-  // 画質はサーバー DEFAULT_QUALITY に任せる（UI / localStorage では持たない）
   applyTheme(getStoredTheme());
   try {
     const thumbsSaved = localStorage.getItem(STORAGE_THUMBS);
@@ -2225,6 +2898,28 @@
     syncFromHash({ resetScroll: true });
   }
 
+  function syncSearchClear() {
+    els.browseClear.disabled = !els.browseQuery.value && !parseHash().query;
+  }
+  els.browseQuery.addEventListener("input", syncSearchClear);
+  window.addEventListener("keydown", event => {
+    if (!els.readerView.hidden || event.isComposing || event.defaultPrevented ||
+        event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.key === "/" && event.target !== els.browseQuery) {
+      event.preventDefault();
+      els.browseQuery.focus();
+      els.browseQuery.select();
+    } else if (event.key === "Escape" && event.target === els.browseQuery) {
+      event.preventDefault();
+      if (!els.browseClear.disabled) els.browseClear.click();
+      else els.browseQuery.blur();
+    }
+  });
+  els.browseTop.addEventListener("click", () => {
+    applyBrowseScroll(0);
+    els.browseTitle.focus({ preventScroll: true });
+  });
+
   els.browseFilters.addEventListener("submit", (event) => {
     event.preventDefault();
     applyBrowseFilters();
@@ -2257,11 +2952,25 @@
   els.readerStage.addEventListener("touchmove", moveReaderTouch, { passive: false });
   els.readerStage.addEventListener("touchend", endReaderTouch, { passive: false });
   els.readerStage.addEventListener("touchcancel", resetReaderTouch, { passive: true });
+  els.readerStage.addEventListener("click", (ev) => {
+    if (ev.pointerType === "touch" || ev.sourceCapabilities?.firesTouchEvents ||
+        ev.target.closest("button, a, input") || !els.loadingOverlay.hidden) return;
+    handleReaderTap(ev.clientX, ev.clientY);
+  });
   if (els.btnReaderSettings) {
     els.btnReaderSettings.addEventListener("click", openReaderSettings);
   }
+  els.btnReaderFinish.addEventListener("click", () => openReaderPageJump(!current?.imageTruncated));
+  document.getElementById("btnReaderRestart").addEventListener("click", () => {
+    closeReaderPageJump();
+    goToReaderIndex(0);
+  });
+  document.getElementById("btnReaderReturn").addEventListener("click", () => {
+    closeReaderPageJump();
+    closeReaderToList();
+  });
   if (els.readerProgress) {
-    els.readerProgress.addEventListener("click", openReaderPageJump);
+    els.readerProgress.addEventListener("click", () => openReaderPageJump());
   }
   if (els.btnCloseReaderSettings) {
     els.btnCloseReaderSettings.addEventListener("click", closeReaderSettings);
@@ -2281,8 +2990,10 @@
   }
   if (els.readerPageJumpDialog) {
     els.readerPageJumpDialog.addEventListener("close", () => {
+      if (els.readerPageJumpDialog.open) return;
+      cancelVolumeRequest();
       if (!els.readerView.hidden && els.readerProgress) {
-        els.readerProgress.focus();
+        els.readerProgress.focus({ preventScroll: true });
       }
     });
     els.readerPageJumpDialog.addEventListener("click", (ev) => {
@@ -2348,6 +3059,31 @@
       if (input.checked) setScrollAxis(input.value);
     });
   });
+  readerSettingsRadios("readerHorizontalMode").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (!input.checked || !isReaderHorizontal()) return;
+      horizontalMode = input.value === "paged" ? "paged" : "scroll";
+      try {
+        localStorage.setItem(STORAGE_HORIZONTAL_MODE, horizontalMode);
+      } catch (_) {
+        /* private mode 等 */
+      }
+      applyScrollAxisClass("horizontal");
+      relayoutReaderForAxis();
+    });
+  });
+  readerSettingsRadios("readerTapMode").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (!input.checked) return;
+      tapMode = input.value;
+      try {
+        localStorage.setItem(STORAGE_TAP_MODE, tapMode);
+      } catch (_) {
+        /* 保存できない環境でも現在の選択を使う。 */
+      }
+      syncReaderSettingsControls();
+    });
+  });
   readerSettingsRadios("readerPageFit").forEach((input) => {
     input.addEventListener("change", () => {
       if (input.checked) setPageFit(input.value);
@@ -2359,49 +3095,43 @@
     });
   });
 
-  // hashchange / popstate の二重発火をまとめる（スマホの戻るスワイプ対策）
-  let historySyncTimer = 0;
-  function scheduleSyncFromHistory() {
-    window.clearTimeout(historySyncTimer);
-    historySyncTimer = window.setTimeout(() => {
-      syncFromHash();
-    }, 0);
+  // 履歴移動の popstate と hashchange は同じ URL を一度だけ描画する。
+  function syncFromHistory(restoreScroll) {
+    if (location.href !== syncedUrl) syncFromHash({ restoreScroll });
   }
 
-  window.addEventListener("hashchange", scheduleSyncFromHistory);
-  window.addEventListener("popstate", () => {
-    // 戻る/進むでは一覧スクロールを再現する
-    restoreBrowseScrollOnNext = true;
-    scheduleSyncFromHistory();
+  window.addEventListener("hashchange", () => syncFromHistory(false));
+  window.addEventListener("popstate", (event) => {
+    syncFromHistory(Boolean(event.state?.reviewEntry));
   });
 
-  // スクロール中に随時保存（hash 変更で scrollY が 0 になる前の位置を残す）
-  window.addEventListener(
-    "scroll",
-    () => {
-      if (els.readerView && !els.readerView.hidden) return;
-      scheduleSaveBrowseScroll();
-    },
-    { passive: true }
-  );
+  window.addEventListener("scroll", () => {
+    if (els.browseView.hidden) return;
+    saveCurrentBrowseScroll();
+    els.browseTop.hidden = window.scrollY < window.innerHeight;
+  }, { passive: true });
 
-  // フォルダリンク押下の瞬間に位置を確定し、遷移中の上書きをロック
-  if (els.dirGrid) {
-    els.dirGrid.addEventListener(
-      "click",
-      (ev) => {
-        if (ev.target.closest("a[data-path], a.card, a.list-row")) {
-          saveCurrentBrowseScroll();
-          browseScrollSaveLocked = true;
-        }
-      },
-      true
-    );
+  // 通常クリックは pushState で進み、新規タブなどでは元の href を使う。
+  function onBrowseLinkClick(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    const link = event.target.closest("a[data-path]");
+    if (!link) return;
+    event.preventDefault();
+    if (renderedBrowseHash && els.dirGrid.contains(link)) {
+      history.replaceState({
+        ...history.state, reviewReturnPath: link.dataset.path, reviewReturnFocus: event.detail === 0,
+      }, "");
+    }
+    navigate("browse", link.dataset.path);
   }
+  els.dirGrid.addEventListener("click", onBrowseLinkClick);
+  els.crumbs.addEventListener("click", onBrowseLinkClick);
 
   // Esc でリーダー終了。j/k・Space は次/前。左右矢印は開き方向に従う。
   window.addEventListener("keydown", (ev) => {
-    if (els.readerView.hidden) return;
+    if (els.readerView.hidden || !els.loadingOverlay.hidden) return;
     // native modal が開いている間は Escape を dialog のみへ渡し、
     // reader のページ移動・終了処理へ到達させない。
     if (
@@ -2411,7 +3141,8 @@
       return;
     }
     if (ev.key === "Escape") {
-      closeReaderToList();
+      if (!els.seekPreview.hidden) cancelSeek();
+      else closeReaderToList();
       return;
     }
     if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
@@ -2459,7 +3190,8 @@
       return;
     }
     ev.preventDefault();
-    goToReaderIndex(lastVisibleIndex + delta);
+    if (isReaderPaged()) turnReaderPage(delta);
+    else goToReaderIndex(adjacentPage(delta));
   });
 
   syncFromHash();

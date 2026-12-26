@@ -99,17 +99,9 @@ function loadImageWithWriteGate(writeGate) {
     getImageConversionEnabled: () => true,
   };
   const helperMock = {
-    sendOriginalImage() {
-      throw new Error("ImageMagick fallback was not expected");
-    },
     async spawnImageMagick() {
       throw new Error("ImageMagick fallback was not expected");
     },
-    setupImageMagickErrorHandling() {},
-    handlePrematureClose: () => false,
-    buildResizeOptions: () => ({}),
-    buildWebpOptions: () => ({}),
-    pipeline: () => Promise.resolve(),
   };
   const statsMock = { recordImageTransfer() {} };
   const memoryCacheMock = {
@@ -133,6 +125,7 @@ function loadImageWithWriteGate(writeGate) {
   vm.runInNewContext(
     source,
     {
+      AbortController,
       Buffer,
       URL,
       URLSearchParams,

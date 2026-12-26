@@ -1,16 +1,11 @@
+const assets = require('./helpers/review-assets');
 const { setReaderOption, togglePageFit } = require('./helpers/reader-settings');
 // 実データ・稼働サーバー不要。実際の UI と合成画像で仮想化境界を往復する。
 const { test, expect } = require("@playwright/test");
 const path = require("path");
 
 async function mockReview(page, total = 120) {
-  const assets = {
-    "/review": "public/review.html",
-    "/review/js/review.js": "public/js/review.js",
-    "/review/js/review-load-queue.js": "public/js/review-load-queue.js",
-    "/review/css/review.css": "public/css/review.css",
-  };
-  await page.route("**/*", async (route) => {
+  await page.route(/^https?:\/\//, async (route) => {
     const url = new URL(route.request().url());
     if (assets[url.pathname]) {
       return route.fulfill({ path: path.join(__dirname, "..", assets[url.pathname]) });
@@ -60,7 +55,9 @@ async function scrollAndCheck(page, index, total = 120, axis = "vertical") {
       const sl0 = stage.scrollLeft;
       const x0 = figure.getBoundingClientRect().left;
       stage.scrollLeft = sl0 + 16;
-      const sign = figure.getBoundingClientRect().left - x0 >= 0 ? 1 : -1;
+      // RTL の先頭で正向きの移動が 0 に丸められたら逆向きにも試す。
+      if (stage.scrollLeft === sl0) stage.scrollLeft = sl0 - 16;
+      const sign = Math.sign((figure.getBoundingClientRect().left - x0) / (stage.scrollLeft - sl0));
       stage.scrollLeft = sl0;
       // 右端揃えのあと、縦テストと同じく読み方向へ 2px 越える（右開きでは左へ）
       const want =
@@ -69,8 +66,7 @@ async function scrollAndCheck(page, index, total = 120, axis = "vertical") {
         figure.getBoundingClientRect().right;
       stage.scrollLeft = sl0 + sign * want;
     } else {
-      const bar = document.getElementById("readerBar").offsetHeight;
-      window.scrollTo(0, figure.getBoundingClientRect().top + window.scrollY - bar + 2);
+      window.scrollTo(0, figure.getBoundingClientRect().top + window.scrollY + 2);
     }
   }, { i: index, axis });
   await expect(page.locator("#readerProgress")).toHaveText(`${index + 1} / ${total}`);
@@ -85,9 +81,7 @@ async function scrollAndCheck(page, index, total = 120, axis = "vertical") {
         offset =
           figure.getBoundingClientRect().right - stage.getBoundingClientRect().right;
       } else {
-        offset =
-          figure.getBoundingClientRect().top -
-          document.getElementById("readerBar").offsetHeight;
+        offset = figure.getBoundingClientRect().top;
       }
     }
     return {
@@ -123,6 +117,17 @@ async function scrollAndCheck(page, index, total = 120, axis = "vertical") {
   })).toBe(true);
 }
 
+test("ページ指定で開いて読み進めた位置を再読込で復元する", async ({ page }) => {
+  await mockReview(page);
+  await page.goto("/review#mode=read&path=fixture&i=0");
+  await loaded(page, 0);
+  await page.keyboard.press("j");
+  await expect(page.locator("#readerProgress")).toHaveText("2 / 120");
+  await page.reload();
+  await loaded(page, 1);
+  await expect(page.locator("#readerProgress")).toHaveText("2 / 120");
+});
+
 test("80枚の作品でも読み込み済み画像を保持する", async ({ page }) => {
   await mockReview(page, 80);
   await page.goto("/review#mode=read&path=fixture&i=0");
@@ -137,7 +142,7 @@ test("途中から再開してキーでページを送れる", async ({ page }) 
   await loaded(page, 40);
   await expect(page.locator("#readerProgress")).toHaveText("41 / 120");
   await expect.poll(() => page.locator('.page[data-index="40"]').evaluate((el) =>
-    Math.abs(el.getBoundingClientRect().top - document.getElementById("readerBar").offsetHeight)
+    Math.abs(el.getBoundingClientRect().top)
   )).toBeLessThan(3);
   await page.keyboard.press("j");
   await expect(page.locator("#readerProgress")).toHaveText("42 / 120");

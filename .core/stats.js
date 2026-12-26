@@ -17,6 +17,8 @@ function createCategoryDefaults() {
     cacheHits: 0,
     originalBytes: 0,
     optimizedBytes: 0,
+    partialRequests: 0,
+    partialBytes: 0,
     savedBytes: 0,
     maxSavedBytes: 0,
   };
@@ -33,6 +35,8 @@ function createInitialAggregate() {
       requests: 0,
       originalBytes: 0,
       optimizedBytes: 0,
+      partialRequests: 0,
+      partialBytes: 0,
       savedBytes: 0,
       maxSavedBytes: 0,
     },
@@ -47,6 +51,7 @@ let aggregate = loadAggregateFromDisk();
 const pendingEntries = [];
 let flushScheduled = false;
 let pendingWriteTimer = null;
+let writing = Promise.resolve();
 
 /**
  * 保存済みの統計ファイルを読み込んで復元する。
@@ -71,7 +76,7 @@ function mergeAggregate(base, incoming) {
       if (incoming.since) base.since = incoming.since;
       if (incoming.lastUpdated) base.lastUpdated = incoming.lastUpdated;
 
-      ["requests", "originalBytes", "optimizedBytes", "savedBytes", "maxSavedBytes"].forEach(
+      ["requests", "originalBytes", "optimizedBytes", "partialRequests", "partialBytes", "savedBytes", "maxSavedBytes"].forEach(
         (key) => {
           if (typeof incoming.totals?.[key] === "number") {
             base.totals[key] = incoming.totals[key];
@@ -81,7 +86,7 @@ function mergeAggregate(base, incoming) {
 
       for (const [name, data] of Object.entries(incoming.categories || {})) {
         const bucket = base.categories[name] || { ...createCategoryDefaults(), name };
-        ["requests", "optimizedResponses", "cacheHits", "originalBytes", "optimizedBytes", "savedBytes", "maxSavedBytes"].forEach(
+        ["requests", "optimizedResponses", "cacheHits", "originalBytes", "optimizedBytes", "partialRequests", "partialBytes", "savedBytes", "maxSavedBytes"].forEach(
           (key) => {
             if (typeof data[key] === "number") bucket[key] = data[key];
           },
@@ -120,6 +125,7 @@ function enqueue(entry) {
  */
 function flushQueue() {
   flushScheduled = false;
+  if (!pendingEntries.length) return;
   while (pendingEntries.length) {
     const entry = pendingEntries.shift();
     applyEntry(entry);
@@ -138,14 +144,24 @@ function applyEntry(entry) {
 
   const bucket = getCategoryBucket(entry.category);
   bucket.requests += 1;
+  aggregate.totals.requests += 1;
+  aggregate.lastUpdated = new Date().toISOString();
+  if (entry.cacheHit) bucket.cacheHits += 1;
+
+  if (entry.partial) {
+    bucket.partialRequests += 1;
+    bucket.partialBytes += optimizedBytes;
+    aggregate.totals.partialRequests += 1;
+    aggregate.totals.partialBytes += optimizedBytes;
+    return;
+  }
+
   bucket.originalBytes += originalBytes;
   bucket.optimizedBytes += optimizedBytes;
   bucket.savedBytes += savedBytes;
   if (savedBytes > 0) bucket.optimizedResponses += 1;
-  if (entry.cacheHit) bucket.cacheHits += 1;
   if (savedBytes > bucket.maxSavedBytes) bucket.maxSavedBytes = savedBytes;
 
-  aggregate.totals.requests += 1;
   aggregate.totals.originalBytes += originalBytes;
   aggregate.totals.optimizedBytes += optimizedBytes;
   aggregate.totals.savedBytes += savedBytes;
@@ -153,7 +169,6 @@ function applyEntry(entry) {
     aggregate.totals.maxSavedBytes = savedBytes;
   }
 
-  aggregate.lastUpdated = new Date().toISOString();
 }
 
 /**
@@ -177,8 +192,26 @@ function schedulePersist() {
 /**
  * 現在の集計情報をファイルに保存する。
  */
-async function persistToDisk() {
+function persistToDisk() {
   pendingWriteTimer = null;
+  writing = writing.then(writeSnapshot);
+}
+
+// 通常停止時は集計待ちの転送と進行中の書き込みの両方を待つ。
+async function flushStats() {
+  for (;;) {
+    if (pendingEntries.length) flushQueue();
+    if (pendingWriteTimer) {
+      clearTimeout(pendingWriteTimer);
+      persistToDisk();
+    }
+    const current = writing;
+    await current;
+    if (current === writing && !pendingEntries.length && !pendingWriteTimer) return;
+  }
+}
+
+async function writeSnapshot() {
   try {
     await fs.promises.mkdir(path.dirname(STATS_FILE), { recursive: true });
     await fs.promises.writeFile(STATS_FILE, JSON.stringify(aggregate, null, 2), "utf8");
@@ -210,13 +243,14 @@ function computeReductionRatio(original, optimized) {
 /**
  * 画像変換の転送結果を記録する。
  */
-function recordImageTransfer({ originalBytes, optimizedBytes, cacheHit }) {
-  if (!getImageConversionEnabled()) return;
+function recordImageTransfer({ originalBytes, optimizedBytes, cacheHit, partial = false }) {
+  if (!partial && !getImageConversionEnabled()) return;
   enqueue({
     category: "image",
     originalBytes,
     optimizedBytes,
     cacheHit: Boolean(cacheHit),
+    partial,
   });
 }
 
@@ -234,6 +268,7 @@ function recordTextCompression({ originalBytes, optimizedBytes }) {
 }
 
 module.exports = {
+  flushStats,
   recordImageTransfer,
   recordTextCompression,
   getStatsSnapshot,
